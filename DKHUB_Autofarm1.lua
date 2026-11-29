@@ -20,6 +20,7 @@ local RED           = Color3.fromRGB(220, 25, 35)   -- สีขอบ/ปุ่
 local SAVE_FOLDER   = "FD_Autofarm"
 local WEBHOOK_FILE  = SAVE_FOLDER .. "/webhook.txt"
 local AUTO_EVOLVE   = true                         -- Evo อัตโนมัติเมื่อมีวัสดุและสำเนาครบ
+local EVO_TARGET    = ""                           -- UUID ยูนิตที่เลือกจากรายการ Evo; ว่าง = เลือกอัตโนมัติ
 
 local LOBBY_PLACE_ID = 8304191830        -- PlaceId ล็อบบี้ (จากต้นฉบับ)
 
@@ -103,6 +104,8 @@ pcall(function()
 end)
 
 local State = { running = false, webhook = "", mystics = 0, startedAt = nil }
+local EvoPicker = { items = {}, render = nil }
+local refreshEvoPicker
 local Notify = {
     mystic = true, target = true, start = true,
     win = true, team = true, error = true,
@@ -226,6 +229,7 @@ local function saveSettings()
             writefile(SETTINGS_FILE, HttpService:JSONEncode({
                 gemThreshold = GEM_THRESHOLD,
                 mysticStopAt = MYSTIC_STOP_AT,
+                evoTarget = EVO_TARGET,
                 notify = Notify,
             }))
         end
@@ -238,6 +242,7 @@ local function loadSettings()
             local d = HttpService:JSONDecode(readfile(SETTINGS_FILE))
             GEM_THRESHOLD = math.clamp(math.floor(tonumber(d.gemThreshold) or GEM_THRESHOLD), 0, 100000000)
             MYSTIC_STOP_AT = math.clamp(math.floor(tonumber(d.mysticStopAt) or MYSTIC_STOP_AT), 1, 99)
+            if type(d.evoTarget) == "string" then EVO_TARGET = d.evoTarget end
             if type(d.notify) == "table" then
                 for k, v in pairs(Notify) do
                     if type(d.notify[k]) == "boolean" then Notify[k] = d.notify[k] end
@@ -548,6 +553,65 @@ local function createMainUI(onToggle)
         end)
     end
 
+    -- ตัวเลือก Evo: รายการนี้จะถูกเติมจาก owned_units ทั้งกระเป๋าและยูนิตที่อยู่ในทีม
+    textLabel("เลือกยูนิตที่จะ Evo", 350, 270, 270, 18, 11, Color3.fromRGB(255, 110, 110))
+    local evoPick = Instance.new("TextButton", body)
+    evoPick.Size, evoPick.Position = UDim2.fromOffset(270, 26), UDim2.fromOffset(350, 292)
+    evoPick.Font, evoPick.TextSize = Enum.Font.Gotham, 10
+    evoPick.TextColor3, evoPick.BackgroundColor3 = Color3.new(1, 1, 1), Color3.fromRGB(28, 28, 28)
+    evoPick.TextXAlignment, evoPick.Text = Enum.TextXAlignment.Left, "  Evo อัตโนมัติ (เลือกตัวพร้อมสุด)"
+    evoPick.ZIndex = 20
+    Instance.new("UICorner", evoPick).CornerRadius = UDim.new(0, 7)
+    local evoList = Instance.new("ScrollingFrame", body)
+    evoList.Size, evoList.Position = UDim2.fromOffset(270, 165), UDim2.fromOffset(350, 122)
+    evoList.BackgroundColor3, evoList.BorderSizePixel = Color3.fromRGB(12, 12, 12), 0
+    evoList.ScrollBarThickness, evoList.CanvasSize = 5, UDim2.fromOffset(0, 0)
+    evoList.Visible, evoList.ZIndex = false, 30
+    local evoLayout = Instance.new("UIListLayout", evoList)
+    evoLayout.Padding = UDim.new(0, 2)
+    evoLayout.SortOrder = Enum.SortOrder.LayoutOrder
+    local function renderEvoList()
+        for _, child in ipairs(evoList:GetChildren()) do
+            if child:IsA("TextButton") then child:Destroy() end
+        end
+        local auto = Instance.new("TextButton", evoList)
+        auto.Size, auto.Text = UDim2.new(1, -6, 0, 24), "อัตโนมัติ (ตัวพร้อมสุด)"
+        auto.Font, auto.TextSize = Enum.Font.Gotham, 10
+        auto.TextColor3, auto.BackgroundColor3 = Color3.new(1, 1, 1), Color3.fromRGB(55, 15, 15)
+        auto.ZIndex = 31
+        auto.MouseButton1Click:Connect(function()
+            EVO_TARGET = ""
+            evoPick.Text = "  Evo อัตโนมัติ (เลือกตัวพร้อมสุด)"
+            evoList.Visible = false
+            saveSettings()
+        end)
+        for _, item in ipairs(EvoPicker.items) do
+            local b = Instance.new("TextButton", evoList)
+            b.Size, b.Text = UDim2.new(1, -6, 0, 24), item.text
+            b.Font, b.TextSize = Enum.Font.Gotham, 10
+            b.TextColor3, b.BackgroundColor3 = Color3.new(1, 1, 1), Color3.fromRGB(35, 35, 35)
+            b.TextXAlignment, b.ZIndex = Enum.TextXAlignment.Left, 31
+            b.MouseButton1Click:Connect(function()
+                EVO_TARGET = item.uuid
+                evoPick.Text = "  " .. item.text
+                evoList.Visible = false
+                saveSettings()
+                if setStatus then setStatus("เลือก Evo: " .. item.text) end
+            end)
+        end
+        evoList.CanvasSize = UDim2.fromOffset(0, (#EvoPicker.items + 1) * 26)
+        if EVO_TARGET ~= "" then
+            for _, item in ipairs(EvoPicker.items) do
+                if item.uuid == EVO_TARGET then evoPick.Text = "  " .. item.text break end
+            end
+        end
+    end
+    EvoPicker.render = renderEvoList
+    evoPick.MouseButton1Click:Connect(function()
+        evoList.Visible = not evoList.Visible
+        if evoList.Visible then renderEvoList() end
+    end)
+
     minBtn.MouseButton1Click:Connect(function()
         minimized = not minimized
         tween(main, 0.25, { Size = minimized and UDim2.fromOffset(640, 32) or UDim2.fromOffset(640, 360) })
@@ -629,6 +693,23 @@ local function ownedUnits()
         return svc.session.collection.collection_profile_data.owned_units
     end)
     return ok and list or {}
+end
+
+refreshEvoPicker = function()
+    EvoPicker.items = {}
+    for _, u in pairs(ownedUnits()) do
+        local data = Game.Units and Game.Units[u.unit_id]
+        local e = data and data.evolve
+        if data and e and e.evolve_unit and Game.Units[e.evolve_unit] then
+            local suffix = u.shiny and " [Shiny]" or ""
+            EvoPicker.items[#EvoPicker.items + 1] = {
+                uuid = u.uuid,
+                text = string.format("%s%s  →  %s", tostring(data.name or u.unit_id), suffix, tostring(Game.Units[e.evolve_unit].name or e.evolve_unit)),
+            }
+        end
+    end
+    table.sort(EvoPicker.items, function(a, b) return a.text:lower() < b.text:lower() end)
+    if EvoPicker.render then EvoPicker.render() end
 end
 
 local function snapshotUuids()
@@ -813,9 +894,10 @@ local function readyEvolution()
     for _, u in pairs(all) do
         local data = Game.Units[u.unit_id]
         local ed = data and data.evolve
+        local selected = EVO_TARGET ~= "" and u.uuid == EVO_TARGET
         if data and ed and ed.evolve_unit and Game.Units[ed.evolve_unit]
-            and not equipped[u.uuid] and not u._locked and not u.locked
-            and not u._equipped_relic and not u.equipped
+            and (selected or not equipped[u.uuid]) and not u._locked and not u.locked
+            and not u._equipped_relic and (selected or not u.equipped)
             and not u.trait
             and not (type(u.traits) == "table" and next(u.traits) ~= nil) then
             local r = evoRequirements(u, data, all)
@@ -843,6 +925,8 @@ local function autoEvolveLobby()
     EvoState.busy = false
     if ok and after > before then
         EvoState.blocked[pick.unit.uuid] = true
+        if EVO_TARGET == pick.unit.uuid then EVO_TARGET = "" saveSettings() end
+        if refreshEvoPicker then refreshEvoPicker() end
         sendWebhook("target", "Evo สำเร็จ", tostring(pick.from) .. " → " .. tostring(pick.to), 10181046)
         say("Evo สำเร็จ: " .. tostring(pick.to))
         return true
@@ -2334,6 +2418,7 @@ local function mainLoop()
             if inLobby() then
                 Place.ready = false
                 checkGems() -- เพชรถึงเกณฑ์ -> สุ่ม + สวม Mythic ถ้าได้
+                refreshEvoPicker()
                 autoEvolveLobby() -- ถ้าวัสดุ/สำเนาครบ ให้ Evo ก่อนจัดทีมรอบถัดไป
                 if alive() and not mysticDone() then equipBestTeam() end -- ยังได้ Mythic ไม่ครบ -> ใส่ตัวที่ดีที่สุดที่มี
                 if alive() and joinStage() then task.wait(8) end
@@ -2413,4 +2498,5 @@ hookAutoRejoin()
 resolveLogo()
 createLoading()
 local setSwitch = createMainUI(onToggle)
+refreshEvoPicker()
 if resume then task.wait(0.5) setSwitch(true) end
