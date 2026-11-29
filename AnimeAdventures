@@ -1,8 +1,8 @@
--- RobScript Team - Anime Adventures · Robly Airflow
+-- DKHUB AA · Robly Airflow
 -- Task navigation: Home, Farm, Units, Battle, Activity, Settings.
 -- Readable source cached for restarting and continuing after teleports.
 local AIRFLOW_SOURCE = [====[
--- RobScript Team - Anime Adventures — Robly Airflow
+-- DKHUB AA — Robly Airflow
 -- Decoded all 4,177 string constants and renamed outer modules for readability.
 -- Original temporary variable names remain where their meaning is uncertain.
 -- UI migrated to Robly Airflow; gameplay, autosaves and reporting are preserved.
@@ -992,7 +992,7 @@ Core.FOLDER = "AA_SmartFarm"
 Core.SETTINGS = Core.FOLDER .. "/settings.json"
 Core.BRAIN = Core.FOLDER .. "/brain.json"
 Core.LOGFILE = Core.FOLDER .. "/log.txt"
-Core.SELF = "RobScript_Team_Anime_Adventures.lua"
+Core.SELF = "DKHUB_AA.lua"
 Core.AIRFLOW_URL = "https://raw.githubusercontent.com/bobloscript/Robly_Airflow/main/Source.luau"
 Core.DISCORD_INVITE = ""
 Core.HIVE_URL = ""
@@ -39029,7 +39029,7 @@ function Reports.postEmbed(akc, bkc)
             ["Content-Type"] = "application/json"
         },
         Body = Utils.json({
-            username = "RobScript Team",
+            username = "DKHUB AA",
             allowed_mentions = {
                 parse = {
                 }
@@ -40571,7 +40571,7 @@ function GUI.modeOptions(Gnc)
     end
     return Hnc
 end
-GUI.TITLE = "RobScript Team - Anime Adventures"
+GUI.TITLE = "DKHUB AA"
 
 function GUI.lbTargetOptions()
     local Zoc = {
@@ -42422,7 +42422,7 @@ function App.unload()
 end
 
 function App.restart()
-    local zxc, Axc = loadstring(readfile(Core.SELF), "=RobScript_Team_Anime_Adventures")
+    local zxc, Axc = loadstring(readfile(Core.SELF), "=DKHUB_AA")
     assert(zxc, Axc)
     App.unload()
     zxc()
@@ -42445,10 +42445,10 @@ pcall(function()
                 return isfile and isfile(%q) and readfile(%q)
             end)
             if ok and type(source) == "string" and source ~= "" then
-                local chunk, err = loadstring(source, "=RobScript_Team_Anime_Adventures")
-                if chunk then chunk() else warn("[RobScript Team] " .. tostring(err)) end
+                local chunk, err = loadstring(source, "=DKHUB_AA")
+                if chunk then chunk() else warn("[DKHUB AA] " .. tostring(err)) end
             else
-                warn("[RobScript Team] Saved script unavailable; run the Airflow file again.")
+                warn("[DKHUB AA] Saved script unavailable; run the Airflow file again.")
             end
         ]], Core.SELF, Core.SELF)
         queue(queued)
@@ -42464,7 +42464,7 @@ task.spawn(function()
     task.wait(2)
     GUI.loop()
 end)
-App.log(1, "INFO", "RobScript Team - Anime Adventures v" .. VERSION .. " started in the " .. App.where .. " (copy " .. App.loadId .. ")")
+App.log(1, "INFO", "DKHUB AA v" .. VERSION .. " started in the " .. App.where .. " (copy " .. App.loadId .. ")")
 print("[AA SF] v" .. VERSION .. " loaded in the " .. App.where .. " · copy " .. App.loadId)
 App.status("Mode", "starting in the " .. App.where)
 task.spawn(function()
@@ -42478,11 +42478,11 @@ end)
 ]====]
 local cached, cacheError = pcall(function()
     assert(type(writefile) == "function", "writefile unavailable")
-    writefile("RobScript_Team_Anime_Adventures.lua", AIRFLOW_SOURCE)
+    writefile("DKHUB_AA.lua", AIRFLOW_SOURCE)
 end)
 if not cached then
-    warn("[RobScript Team] Teleport cache could not be written: " .. tostring(cacheError))
+    warn("[DKHUB AA] Teleport cache could not be written: " .. tostring(cacheError))
 end
-local run, compileError = loadstring(AIRFLOW_SOURCE, "=RobScript_Team_Anime_Adventures")
+local run, compileError = loadstring(AIRFLOW_SOURCE, "=DKHUB_AA")
 assert(run, compileError)
 return run()
