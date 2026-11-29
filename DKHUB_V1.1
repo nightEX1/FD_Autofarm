@@ -16,6 +16,25 @@ end
 local VERSION = "2.0"
 local CHANGELOG = {
     {
+        v = "2.0",
+        date = "Nov 29, 2026",
+        title = "AnimeAdventures · Update announcement",
+        items = {
+            {
+                "📢",
+                "ประกาศอัปเดต AnimeAdventures",
+                "เพิ่ม Auto Evo พร้อมเลือกยูนิต, Auto Portal ใช้ประตูในกระเป๋า, Auto KaiTan [ฟาร์มจาก0จนโหด], โลโก้ใหม่ และ Webhook ที่เลือกประเภทแจ้งเตือนได้",
+                "NEW"
+            },
+            {
+                "🛠️",
+                "DKHUB_V1.1",
+                "ไฟล์หลักรุ่นนี้ใช้ชื่อ DKHUB_V1.1 และระบบจะแจ้งเตือนเมื่อมีประกาศเวอร์ชันใหม่",
+                "IMPROVED"
+            }
+        }
+    },
+    {
         v = "1.0",
         date = "Oct 30, 2026",
         title = "First version",
@@ -41817,7 +41836,9 @@ function GUI.build()
         App.saveSoon()
         task.delay(Fuc and 8 or 5, function()
             pcall(function()
-                urc:Notify("Updated to v" .. VERSION, CHANGELOG [1].title, 10, "default")
+                local announcement = CHANGELOG[1]
+                local detail = announcement and announcement.items and announcement.items[1] and announcement.items[1][3] or "ดูรายละเอียดในแท็บ Updates"
+                urc:Notify("ประกาศอัปเดต v" .. VERSION, detail, 12, "success")
             end)
         end)
     end
