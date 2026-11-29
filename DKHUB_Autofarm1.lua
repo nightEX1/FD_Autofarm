@@ -19,6 +19,7 @@ local HUB_NAME      = "DKHUB AutoFram"
 local RED           = Color3.fromRGB(220, 25, 35)   -- สีขอบ/ปุ่ม/แถบโหลด (ธีมแดง-ดำ)
 local SAVE_FOLDER   = "FD_Autofarm"
 local WEBHOOK_FILE  = SAVE_FOLDER .. "/webhook.txt"
+local AUTO_EVOLVE   = true                         -- Evo อัตโนมัติเมื่อมีวัสดุและสำเนาครบ
 
 local LOBBY_PLACE_ID = 8304191830        -- PlaceId ล็อบบี้ (จากต้นฉบับ)
 
@@ -122,8 +123,9 @@ local function tween(obj, t, props, style, dir)
 end
 
 
--- โลโก้: ถ้า ID ที่ให้มาเป็น Decal จะดึงรูปจริงออกมาให้ (ไม่งั้นรูปไม่ขึ้น) ถ้าเป็นรูปอยู่แล้วก็ใช้ตรงๆ
-local LOGO = IMAGE_ID
+-- โลโก้: ใช้ thumbnail เป็น fallback เพราะบาง executor โหลด rbxassetid ของ Decal ตรงๆ ไม่ได้
+local LOGO_FALLBACK = "rbxthumb://type=Asset&id=78028716933387&w=420&h=420"
+local LOGO = LOGO_FALLBACK
 local function resolveLogo()
     local id = tostring(IMAGE_ID):match("%d+")
     if not id or id == "0" then return end
@@ -135,7 +137,7 @@ local function resolveLogo()
                 local tex
                 if o:IsA("Decal") or o:IsA("Texture") then tex = o.Texture
                 elseif o:IsA("ImageLabel") or o:IsA("ImageButton") then tex = o.Image end
-                if tex and tex ~= "" then LOGO = tex break end
+                if tex and tex ~= "" and tex ~= "rbxassetid://0" then LOGO = tex break end
             end
             for _, o in ipairs(objs) do o:Destroy() end
         end)
@@ -143,6 +145,16 @@ local function resolveLogo()
     end)
     local t0 = os.clock()
     while not done and os.clock() - t0 < 4 do task.wait(0.05) end
+end
+local function setLogo(image)
+    image.Image = LOGO
+    image.ScaleType = Enum.ScaleType.Fit
+    image.ImageTransparency = 0
+    pcall(function()
+        image.ImageFailed:Connect(function()
+            if image.Parent then image.Image = LOGO_FALLBACK end
+        end)
+    end)
 end
 
 local function remote(name)
@@ -357,7 +369,8 @@ local function createLoading()
 
     local icon = Instance.new("ImageLabel", box)
     icon.AnchorPoint, icon.Position, icon.Size = Vector2.new(.5, 0), UDim2.new(.5, 0, 0, 30), UDim2.fromOffset(90, 90)
-    icon.BackgroundTransparency, icon.Image = 1, LOGO
+    icon.BackgroundTransparency = 1
+    setLogo(icon)
     local floatTween = TweenService:Create(icon,
         TweenInfo.new(0.9, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true),
         { Position = UDim2.new(.5, 0, 0, 10) })
@@ -472,7 +485,8 @@ local function createMainUI(onToggle)
     -- ฝั่งซ้าย: การทำงานและการตั้งค่า
     local img = Instance.new("ImageLabel", body)
     img.Position, img.Size = UDim2.fromOffset(18, 10), UDim2.fromOffset(48, 48)
-    img.BackgroundTransparency, img.Image = 1, LOGO
+    img.BackgroundTransparency = 1
+    setLogo(img)
     textLabel("Auto Kaitan / ออโต้ฟาร์ม", 78, 12, 190, 22, 14, Color3.new(1, 1, 1))
 
     local sw = Instance.new("TextButton", body)
@@ -740,6 +754,117 @@ local function unitScore(u)
     end)
     local evo = tostring(u.unit_id):find("_evolved", 1, true) and 1 or 0
     return rank * 1e6 + evo * 1e5 + dps * 10 + (tonumber(u.level) or 0)
+end
+
+-------------------------------------------------------------------------------
+-- Evolution (พอร์ตแนวคิดจาก RobScript: ตรวจ owned_units + item/unit requirement)
+-------------------------------------------------------------------------------
+local EvoState = { last = 0, blocked = {}, busy = false }
+
+local function evoInventory()
+    local ok, svc = pcall(function()
+        return Game.Loader.load_client_service(nil, "ItemInventoryServiceClient")
+    end)
+    return ok and svc and svc.session and svc.session.inventory or nil
+end
+
+local function evoItemCount(id)
+    local inv = evoInventory()
+    if not inv then return 0 end
+    local ok, n = pcall(function() return inv:get_number_of_owned_item(id) end)
+    return ok and (tonumber(n) or 0) or 0
+end
+
+local function evoOwnedCount(list, id, shinyOnly)
+    local n = 0
+    for _, u in pairs(list or {}) do
+        if u.unit_id == id and (not shinyOnly or u.shiny == true) then n += 1 end
+    end
+    return n
+end
+
+local function evoTakedownReady(u, req)
+    if type(req) ~= "table" then return true end
+    local need = tonumber(req.amount or req.need or req.count or req.takedowns or req.kills)
+    if not need then return true end
+    local have = tonumber(u.total_takedowns or u.takedown_count or u.total_kills or u.kill_count) or 0
+    return have >= need
+end
+
+local function evoRequirements(u, data, all)
+    local e = data and data.evolve
+    if type(e) ~= "table" or not e.evolve_unit then return nil end
+    local req = u.shiny and e.shiny or e.normal
+    req = req or e
+    local missing = {}
+    for _, item in pairs(req.item_requirement or {}) do
+        local id, need = item.item_id or item.id, tonumber(item.amount) or 1
+        if id then
+            local have = evoItemCount(id)
+            if have < need then missing[#missing + 1] = string.format("item %s %d/%d", tostring(id), have, need) end
+        end
+    end
+    for _, item in pairs(req.unit_requirement or {}) do
+        local id, need = item.unit_id or item.id, tonumber(item.amount) or 1
+        local have = evoOwnedCount(all, id, item.shiny == true)
+        -- source หักตัวต้นทางออกจากจำนวนสำเนาที่ต้องหา เหมือน RobScript
+        local required = need - ((id == u.unit_id and (not item.shiny or u.shiny)) and 1 or 0)
+        if have < required then
+            missing[#missing + 1] = string.format("unit %s %d/%d", tostring(id), math.max(0, have), math.max(0, required))
+        end
+    end
+    if not evoTakedownReady(u, req.takedown or req.takedowns or req.kills) then
+        missing[#missing + 1] = "takedown ยังไม่ครบ"
+    end
+    return { to = e.evolve_unit, data = req, missing = missing }
+end
+
+local function readyEvolution()
+    if not Game.Units then return nil end
+    local all = ownedUnits()
+    local equipped = {}
+    for _, e in ipairs(equippedUnits()) do equipped[e.uuid] = true end
+    local best
+    for _, u in pairs(all) do
+        local data = Game.Units[u.unit_id]
+        local ed = data and data.evolve
+        if data and ed and ed.evolve_unit and Game.Units[ed.evolve_unit]
+            and not equipped[u.uuid] and not u._locked and not u.locked
+            and not u._equipped_relic and not u.equipped
+            and not u.trait
+            and not (type(u.traits) == "table" and next(u.traits) ~= nil) then
+            local r = evoRequirements(u, data, all)
+            if r and #r.missing == 0 and not EvoState.blocked[u.uuid] then
+                local score = unitScore(u) + 100000
+                if not best or score > best.score then
+                    best = { unit = u, from = u.unit_id, to = r.to, score = score }
+                end
+            end
+        end
+    end
+    return best
+end
+
+local function autoEvolveLobby()
+    if not AUTO_EVOLVE or not inLobby() or EvoState.busy or os.clock() - EvoState.last < 8 then return false end
+    local pick = readyEvolution()
+    if not pick then return false end
+    EvoState.busy, EvoState.last = true, os.clock()
+    local before = evoOwnedCount(ownedUnits(), pick.to)
+    say("พบ Evo พร้อม: " .. tostring(pick.from) .. " -> " .. tostring(pick.to))
+    local ok = fire("evolve_unit", pick.unit.uuid)
+    task.wait(2)
+    local after = evoOwnedCount(ownedUnits(), pick.to)
+    EvoState.busy = false
+    if ok and after > before then
+        EvoState.blocked[pick.unit.uuid] = true
+        sendWebhook("target", "Evo สำเร็จ", tostring(pick.from) .. " → " .. tostring(pick.to), 10181046)
+        say("Evo สำเร็จ: " .. tostring(pick.to))
+        return true
+    end
+    EvoState.blocked[pick.unit.uuid] = true
+    warn("[FD] Evo ไม่สำเร็จหรือ server ยังไม่อัปเดต: " .. tostring(pick.from))
+    return false
 end
 
 local function equipBestTeam()
@@ -2224,6 +2349,7 @@ local function mainLoop()
             if inLobby() then
                 Place.ready = false
                 checkGems() -- เพชรถึงเกณฑ์ -> สุ่ม + สวม Mythic ถ้าได้
+                autoEvolveLobby() -- ถ้าวัสดุ/สำเนาครบ ให้ Evo ก่อนจัดทีมรอบถัดไป
                 if alive() and not mysticDone() then equipBestTeam() end -- ยังได้ Mythic ไม่ครบ -> ใส่ตัวที่ดีที่สุดที่มี
                 if alive() and joinStage() then task.wait(8) end
             else
