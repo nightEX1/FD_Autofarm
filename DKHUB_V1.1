@@ -1,8 +1,8 @@
--- DKHUB AA · Robly Airflow
+-- AnimeAdventures · Robly Airflow
 -- Task navigation: Home, Farm, Units, Battle, Activity, Settings.
 -- Readable source cached for restarting and continuing after teleports.
 local AIRFLOW_SOURCE = [====[
--- DKHUB AA — Robly Airflow
+-- AnimeAdventures — Robly Airflow
 -- Decoded all 4,177 string constants and renamed outer modules for readability.
 -- Original temporary variable names remain where their meaning is uncertain.
 -- UI migrated to Robly Airflow; gameplay, autosaves and reporting are preserved.
@@ -992,7 +992,8 @@ Core.FOLDER = "AA_SmartFarm"
 Core.SETTINGS = Core.FOLDER .. "/settings.json"
 Core.BRAIN = Core.FOLDER .. "/brain.json"
 Core.LOGFILE = Core.FOLDER .. "/log.txt"
-Core.SELF = "DKHUB_AA.lua"
+Core.SELF = "DKHUB_V1.1"
+Core.LOGO = "rbxassetid://78028716933387"
 Core.AIRFLOW_URL = "https://raw.githubusercontent.com/bobloscript/Robly_Airflow/main/Source.luau"
 Core.DISCORD_INVITE = ""
 Core.HIVE_URL = ""
@@ -1081,6 +1082,7 @@ Core.DEFAULTS = {
     onlyInfinite = false,
     onlyPortals = false,
     onlyArtifact = false,
+    onlyKaiTan = false,
     pickRaid = "",
     pickStory = "",
     pickLegend = "",
@@ -1131,6 +1133,11 @@ Core.DEFAULTS = {
     logConsole = false,
     logLevel = 1,
     shareStats = false,
+    webhookUrl = "",
+    webhookMatch = true,
+    webhookUnit = true,
+    webhookStudy = true,
+    webhookSuggest = true,
     useHive = false,
     shareChosen = false,
     shareNoticed = false
@@ -16109,7 +16116,8 @@ do
     if Config.pickPortal == "off" then
         Config.portals, Config.pickPortal = false, "smart"
     end
-    Config.useHive, Config.shareStats = false, false
+    Config.useHive = false
+    Core.WEBHOOK_URL = tostring(Config.webhookUrl or "")
     Config.cfgv = 1
     if not Config.simpleGui then
         Config.simpleGui = true
@@ -18052,10 +18060,18 @@ function Modes.eventNow()
 end
 
 function Modes.onlyOn()
-    return Config.onlyRaids or Config.onlyStory or Config.onlyChallenges or (Config.onlyCoins and Modes.eventNow() ~= nil) or Config.onlyDungeons or Config.onlyLegend or Config.onlyInfinite or Config.onlyPortals or Config.onlyArtifact
+    return Config.onlyRaids or Config.onlyStory or Config.onlyChallenges or (Config.onlyCoins and Modes.eventNow() ~= nil) or Config.onlyDungeons or Config.onlyLegend or Config.onlyInfinite or Config.onlyPortals or Config.onlyArtifact or Config.onlyKaiTan
+end
+
+function Modes.isKaiTan(Pk)
+    local text = string.lower(table.concat({ tostring(Pk and Pk.key or ""), tostring(Pk and Pk.id or ""), tostring(Pk and Pk.name or ""), tostring(Pk and Pk.label or "") }, " "))
+    return text:find("kaitan", 1, true) ~= nil or text:find("kai tan", 1, true) ~= nil or text:find("kai-tan", 1, true) ~= nil
 end
 
 function Modes.allowed(Pk)
+    if Config.onlyKaiTan then
+        return Modes.isKaiTan(Pk)
+    end
     if Config.dailyLoop and Pk.kind == "daily" then
         return true
     end
@@ -18145,6 +18161,10 @@ function Modes.onlyText()
         {
             "onlyDungeons",
             "dungeons"
+        },
+        {
+            "onlyKaiTan",
+            "KaiTan"
         }
     }) do
         if Config [Vk [1]] and Vk [2] then
@@ -20515,7 +20535,7 @@ function Reports.studyFit(ny)
 end
 
 function Reports.sendStudy(vy)
-    if not (Config.shareStats and Core.WEBHOOK_URL ~= "") then
+    if not (Config.shareStats and Config.webhookStudy and Core.WEBHOOK_URL ~= "") then
         return
     end
     for wy = 1, math.max(1, tonumber(vy) or 1) do
@@ -38961,7 +38981,7 @@ function Reports.match(Xic)
         local Qjc, Rjc = pcall(readfile, Ojc)
         pcall(writefile, Ojc, (Qjc and Rjc or "") .. Pjc)
     end
-    if Config.shareStats and Core.WEBHOOK_URL ~= "" then
+    if Config.shareStats and Config.webhookMatch and Core.WEBHOOK_URL ~= "" then
         Kjc.id = Brain.anonId
         table.insert(Brain.aaHiveQ, Reports.fit(Kjc))
         while # Brain.aaHiveQ > 30 do
@@ -39029,7 +39049,7 @@ function Reports.postEmbed(akc, bkc)
             ["Content-Type"] = "application/json"
         },
         Body = Utils.json({
-            username = "DKHUB AA",
+            username = "AnimeAdventures",
             allowed_mentions = {
                 parse = {
                 }
@@ -39183,7 +39203,7 @@ function Reports.hiveDrops(Ikc)
 end
 
 function Reports.sendUnit()
-    if not (Config.shareStats and Core.WEBHOOK_URL ~= "") or Reports.sending then
+    if not (Config.shareStats and Config.webhookUnit and Core.WEBHOOK_URL ~= "") or Reports.sending then
         return
     end
     local Lkc = Reports.hive()
@@ -39546,6 +39566,14 @@ GUI.SHORT_TEXT = {
     ["Matchmake The Summer Hunt"] = { "Summer Hunt", "Find a party for the current Summer Hunt." },
     ["Matchmaking Wait"] = { "Party wait", "After this time, start alone if no party joined." },
     ["Focus On"] = { "Target evolution", "Choose one unit, or let Smart pick your goal." },
+    ["Auto Evo"] = { "Auto Evo", "ฟาร์มของที่ต้องใช้แล้ว Evo ยูนิตที่เลือก" },
+    ["Portals"] = { "Auto Portal", "ใช้ประตูในกระเป๋าแล้วเล่นจนชนะ" },
+    ["Auto KaiTan"] = { "Auto KaiTan", "[ฟาร์มจาก0จนโหด]" },
+    ["Webhook URL"] = { "Webhook URL", "ใส่ URL Discord เพื่อรับแจ้งเตือน" },
+    ["Match Notifications"] = { "Match notifications", "แจ้งผลการเล่นแต่ละรอบ" },
+    ["Unit Notifications"] = { "Unit notifications", "แจ้ง Evo และการเปลี่ยนแปลงยูนิต" },
+    ["Study Notifications"] = { "Study notifications", "แจ้งผลการศึกษา/ทดลองยูนิต" },
+    ["Suggestion Notifications"] = { "Suggestion notifications", "แจ้งข้อเสนอแนะผ่าน Webhook" },
     ["Takedown Training"] = { "Train takedowns", "Bring a trainee when the rest of the team can win." },
     ["Leave When Trained"] = { "Return when trained", "Leave Infinite once training and nearby daily gems are done." },
     ["Make My Team Stronger"] = { "Automatic upgrades", "Improve your core units using available resources." },
@@ -40571,7 +40599,7 @@ function GUI.modeOptions(Gnc)
     end
     return Hnc
 end
-GUI.TITLE = "DKHUB AA"
+GUI.TITLE = "AnimeAdventures"
 
 function GUI.lbTargetOptions()
     local Zoc = {
@@ -41040,6 +41068,7 @@ function GUI.build()
     end
     psc("Portal", "Smart, or one kind to play whenever you hold one", "portal", "pickPortal")
     Arc(bsc, "Play Portals You Can't Beat", "Your portals go first even when the simulator says your team will lose there. Off: only the ones your team can win, or has won, go first", "portalsAny")
+    Arc(bsc, "Auto KaiTan", "[ฟาร์มจาก0จนโหด] เล่นโหมดที่ชื่อ KaiTan อัตโนมัติเมื่อเกมมีโหมดนี้", "onlyKaiTan")
     bsc:Section("Raids and Dungeon")
     dsc("Raids", "While tries are left today: gems and raid items", {
         "raids"
@@ -41229,6 +41258,15 @@ function GUI.build()
             Trc("Focus", Vsc ~= "" and "focusing on this unit" or "Smart Play chooses", "success")
         end)
     end
+    vrc.autoEvolve = bsc:Toggle("Auto Evo", "เลือกยูนิตด้านบน แล้วฟาร์มไอเทม/สำเนา/ Takedown จนพร้อม Evo", Config.autoEvolve, function(Wsc)
+        xrc("autoEvolve", Wsc and Config.evolveUnit ~= "")
+        FarmHub.last.goals, FarmHub.last.trainScan, Training._at, Modes.lastScored = nil, nil, nil, nil
+        if Wsc and Config.evolveUnit == "" then
+            Trc("Auto Evo", "เลือกยูนิตใน Focus On ก่อน", "warning")
+        else
+            Trc("Auto Evo", Wsc and "เริ่มฟาร์มเพื่อ Evo" or "ปิด Auto Evo", "success")
+        end
+    end)
     bsc:Section("Ready now")
     GUI.readyLabel = bsc:Label("…")
     bsc:Section("Evolutions in reach (strongest first)")
@@ -41652,6 +41690,16 @@ function GUI.build()
     Arc(bsc, "Auto Rewards", "Daily login, finished quests, battle pass, milestones", "rewards")
     Arc(bsc, "Redeem Codes", "Promo codes from the guides, at most once a day", "codes")
     Arc(bsc, "Community Tips", "Tier ratings for units the game hides, banner picks, buff chaining", "community")
+    bsc:Section("Webhook notifications")
+    bsc:Input("Webhook URL", "Discord Webhook URL", "https://discord.com/api/webhooks/...", Config.webhookUrl, function(Xtc)
+        Core.WEBHOOK_URL = tostring(Xtc or ""):gsub("%s+", "")
+        xrc("webhookUrl", Core.WEBHOOK_URL)
+        xrc("shareStats", Core.WEBHOOK_URL ~= "")
+    end)
+    Arc(bsc, "Match Notifications", "ส่งผลลัพธ์การเล่นแต่ละรอบ", "webhookMatch")
+    Arc(bsc, "Unit Notifications", "ส่งข่าว Evo/ยูนิต", "webhookUnit")
+    Arc(bsc, "Study Notifications", "ส่งผล Study/Trial", "webhookStudy")
+    Arc(bsc, "Suggestion Notifications", "ส่ง Suggestion", "webhookSuggest")
     bsc:Section("Gold shop")
     Arc(bsc, "Star Fruits For Gold", "Buys evolve material from the daily gold shop", "goldShop")
     Grc(bsc, "Gold Floor", "Star Fruits never take your gold below this", "goldFloor", {
@@ -42422,7 +42470,7 @@ function App.unload()
 end
 
 function App.restart()
-    local zxc, Axc = loadstring(readfile(Core.SELF), "=DKHUB_AA")
+    local zxc, Axc = loadstring(readfile(Core.SELF), "=DKHUB_V1.1")
     assert(zxc, Axc)
     App.unload()
     zxc()
@@ -42445,10 +42493,10 @@ pcall(function()
                 return isfile and isfile(%q) and readfile(%q)
             end)
             if ok and type(source) == "string" and source ~= "" then
-                local chunk, err = loadstring(source, "=DKHUB_AA")
-                if chunk then chunk() else warn("[DKHUB AA] " .. tostring(err)) end
+                local chunk, err = loadstring(source, "=DKHUB_V1.1")
+                if chunk then chunk() else warn("[AnimeAdventures] " .. tostring(err)) end
             else
-                warn("[DKHUB AA] Saved script unavailable; run the Airflow file again.")
+                warn("[AnimeAdventures] Saved script unavailable; run the Airflow file again.")
             end
         ]], Core.SELF, Core.SELF)
         queue(queued)
@@ -42464,7 +42512,7 @@ task.spawn(function()
     task.wait(2)
     GUI.loop()
 end)
-App.log(1, "INFO", "DKHUB AA v" .. VERSION .. " started in the " .. App.where .. " (copy " .. App.loadId .. ")")
+App.log(1, "INFO", "AnimeAdventures v" .. VERSION .. " started in the " .. App.where .. " (copy " .. App.loadId .. ")")
 print("[AA SF] v" .. VERSION .. " loaded in the " .. App.where .. " · copy " .. App.loadId)
 App.status("Mode", "starting in the " .. App.where)
 task.spawn(function()
@@ -42478,11 +42526,11 @@ end)
 ]====]
 local cached, cacheError = pcall(function()
     assert(type(writefile) == "function", "writefile unavailable")
-    writefile("DKHUB_AA.lua", AIRFLOW_SOURCE)
+    writefile("DKHUB_V1.1", AIRFLOW_SOURCE)
 end)
 if not cached then
-    warn("[DKHUB AA] Teleport cache could not be written: " .. tostring(cacheError))
+    warn("[AnimeAdventures] Teleport cache could not be written: " .. tostring(cacheError))
 end
-local run, compileError = loadstring(AIRFLOW_SOURCE, "=DKHUB_AA")
+local run, compileError = loadstring(AIRFLOW_SOURCE, "=DKHUB_V1.1")
 assert(run, compileError)
 return run()
