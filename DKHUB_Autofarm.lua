@@ -19,6 +19,8 @@ local HUB_NAME      = "DKHUB AutoFram"
 local RED           = Color3.fromRGB(220, 25, 35)   -- สีขอบ/ปุ่ม/แถบโหลด (ธีมแดง-ดำ)
 local SAVE_FOLDER   = "FD_Autofarm"
 local WEBHOOK_FILE  = SAVE_FOLDER .. "/webhook.txt"
+local AUTO_EVOLVE   = true                         -- Evo อัตโนมัติเมื่อมีวัสดุและสำเนาครบ
+local EVO_TARGET    = ""                           -- UUID ยูนิตที่เลือกจากรายการ Evo; ว่าง = เลือกอัตโนมัติ
 
 local LOBBY_PLACE_ID = 8304191830        -- PlaceId ล็อบบี้ (จากต้นฉบับ)
 
@@ -63,14 +65,16 @@ local MYSTIC_STOP_AT = 2                  -- ปรับได้จาก UI
 local BEST_TEAM        = true
 local TEAM_SIZE        = 6                  -- [แก้ตรงนี้] จำนวนช่องทีม
 local TEAM_FARM_SLOTS  = 1                  -- เลือก Bulby หรือ CEO เพียง 1 ตัว
+local FIELD_MAX        = 20                 -- จำนวนยูนิตบนสนามสูงสุด ไม่ใช่จำนวนช่องทีม
 
 -- รันสคริปต์ซ้ำเองหลังเกมวาร์ป/รีจอยน์ (ต้องใช้ executor ที่มี queue_on_teleport)
 -- ใส่อย่างใดอย่างหนึ่ง: SCRIPT_URL (ลิงก์ raw ของสคริปต์นี้) หรือเซฟไฟล์นี้ไว้ใน workspace ชื่อ SCRIPT_FILE
 local SCRIPT_URL   = "https://raw.githubusercontent.com/nightEX1/FD_Autofarm/main/DKHUB_Autofarm.lua"
-local SCRIPT_FILE  = "DKHUB_Autofarm.lua"      -- ไฟล์ในโฟลเดอร์ workspace ของ executor
+local SCRIPT_FILE  = "DKHUB_Autofarm1.lua"      -- ไฟล์ในโฟลเดอร์ workspace ของ executor
 local AUTO_REJOIN  = true                   -- หลุด/ถูกเตะ -> เข้าเกมใหม่เองแล้วรันสคริปต์ต่อ
 
-local LOOP_DELAY = 0.5
+local LOOP_DELAY = 0.2                 -- วนประเมินเร็วขึ้นระหว่างด่าน
+local PLACE_CONFIRM_TIMEOUT = 1.25     -- ไม่รอ 3 วินาทีทุกครั้ง ถ้า server ไม่สร้างตัวใหม่ให้ไป action อื่น
 
 -- ออโต้ข้ามเวฟ: ชื่อ Remote โหวตข้ามเวฟไม่มีในไฟล์ต้นฉบับ -> ใส่เองได้ ถ้าเว้นว่างจะค้นหาชื่อที่มีคำว่า "skip"
 local SKIP_REMOTE   = nil               -- [แก้ตรงนี้] เช่น "vote_wave_skip" ถ้ารู้ชื่อจริง
@@ -100,6 +104,8 @@ pcall(function()
 end)
 
 local State = { running = false, webhook = "", mystics = 0, startedAt = nil }
+local EvoPicker = { items = {}, render = nil }
+local refreshEvoPicker
 local Notify = {
     mystic = true, target = true, start = true,
     win = true, team = true, error = true,
@@ -120,27 +126,23 @@ local function tween(obj, t, props, style, dir)
 end
 
 
--- โลโก้: ถ้า ID ที่ให้มาเป็น Decal จะดึงรูปจริงออกมาให้ (ไม่งั้นรูปไม่ขึ้น) ถ้าเป็นรูปอยู่แล้วก็ใช้ตรงๆ
+-- โลโก้เป็น Asset ID โดยตรง ใช้ rbxthumb เฉพาะกรณี Roblox/executor โหลด asset ไม่สำเร็จ
+local LOGO_FALLBACK = "rbxthumb://type=Asset&id=78028716933387&w=420&h=420"
 local LOGO = IMAGE_ID
 local function resolveLogo()
+    -- คงค่า rbxassetid ตาม Asset ID ที่ผู้ใช้ให้มา ไม่แปลงผ่าน GetObjects
     local id = tostring(IMAGE_ID):match("%d+")
-    if not id or id == "0" then return end
-    local done = false
-    task.spawn(function()
-        pcall(function()
-            local objs = game:GetObjects("rbxassetid://" .. id)
-            for _, o in ipairs(objs) do
-                local tex
-                if o:IsA("Decal") or o:IsA("Texture") then tex = o.Texture
-                elseif o:IsA("ImageLabel") or o:IsA("ImageButton") then tex = o.Image end
-                if tex and tex ~= "" then LOGO = tex break end
-            end
-            for _, o in ipairs(objs) do o:Destroy() end
+    if id and id ~= "0" then LOGO = "rbxassetid://" .. id end
+end
+local function setLogo(image)
+    image.Image = LOGO
+    image.ScaleType = Enum.ScaleType.Fit
+    image.ImageTransparency = 0
+    pcall(function()
+        image.ImageFailed:Connect(function()
+            if image.Parent then image.Image = LOGO_FALLBACK end
         end)
-        done = true
     end)
-    local t0 = os.clock()
-    while not done and os.clock() - t0 < 4 do task.wait(0.05) end
 end
 
 local function remote(name)
@@ -227,6 +229,7 @@ local function saveSettings()
             writefile(SETTINGS_FILE, HttpService:JSONEncode({
                 gemThreshold = GEM_THRESHOLD,
                 mysticStopAt = MYSTIC_STOP_AT,
+                evoTarget = EVO_TARGET,
                 notify = Notify,
             }))
         end
@@ -239,6 +242,7 @@ local function loadSettings()
             local d = HttpService:JSONDecode(readfile(SETTINGS_FILE))
             GEM_THRESHOLD = math.clamp(math.floor(tonumber(d.gemThreshold) or GEM_THRESHOLD), 0, 100000000)
             MYSTIC_STOP_AT = math.clamp(math.floor(tonumber(d.mysticStopAt) or MYSTIC_STOP_AT), 1, 99)
+            if type(d.evoTarget) == "string" then EVO_TARGET = d.evoTarget end
             if type(d.notify) == "table" then
                 for k, v in pairs(Notify) do
                     if type(d.notify[k]) == "boolean" then Notify[k] = d.notify[k] end
@@ -355,7 +359,8 @@ local function createLoading()
 
     local icon = Instance.new("ImageLabel", box)
     icon.AnchorPoint, icon.Position, icon.Size = Vector2.new(.5, 0), UDim2.new(.5, 0, 0, 30), UDim2.fromOffset(90, 90)
-    icon.BackgroundTransparency, icon.Image = 1, LOGO
+    icon.BackgroundTransparency = 1
+    setLogo(icon)
     local floatTween = TweenService:Create(icon,
         TweenInfo.new(0.9, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true),
         { Position = UDim2.new(.5, 0, 0, 10) })
@@ -470,7 +475,8 @@ local function createMainUI(onToggle)
     -- ฝั่งซ้าย: การทำงานและการตั้งค่า
     local img = Instance.new("ImageLabel", body)
     img.Position, img.Size = UDim2.fromOffset(18, 10), UDim2.fromOffset(48, 48)
-    img.BackgroundTransparency, img.Image = 1, LOGO
+    img.BackgroundTransparency = 1
+    setLogo(img)
     textLabel("Auto Kaitan / ออโต้ฟาร์ม", 78, 12, 190, 22, 14, Color3.new(1, 1, 1))
 
     local sw = Instance.new("TextButton", body)
@@ -546,6 +552,65 @@ local function createMainUI(onToggle)
             saveSettings()
         end)
     end
+
+    -- ตัวเลือก Evo: รายการนี้จะถูกเติมจาก owned_units ทั้งกระเป๋าและยูนิตที่อยู่ในทีม
+    textLabel("เลือกยูนิตที่จะ Evo", 350, 270, 270, 18, 11, Color3.fromRGB(255, 110, 110))
+    local evoPick = Instance.new("TextButton", body)
+    evoPick.Size, evoPick.Position = UDim2.fromOffset(270, 26), UDim2.fromOffset(350, 292)
+    evoPick.Font, evoPick.TextSize = Enum.Font.Gotham, 10
+    evoPick.TextColor3, evoPick.BackgroundColor3 = Color3.new(1, 1, 1), Color3.fromRGB(28, 28, 28)
+    evoPick.TextXAlignment, evoPick.Text = Enum.TextXAlignment.Left, "  Evo อัตโนมัติ (เลือกตัวพร้อมสุด)"
+    evoPick.ZIndex = 20
+    Instance.new("UICorner", evoPick).CornerRadius = UDim.new(0, 7)
+    local evoList = Instance.new("ScrollingFrame", body)
+    evoList.Size, evoList.Position = UDim2.fromOffset(270, 165), UDim2.fromOffset(350, 122)
+    evoList.BackgroundColor3, evoList.BorderSizePixel = Color3.fromRGB(12, 12, 12), 0
+    evoList.ScrollBarThickness, evoList.CanvasSize = 5, UDim2.fromOffset(0, 0)
+    evoList.Visible, evoList.ZIndex = false, 30
+    local evoLayout = Instance.new("UIListLayout", evoList)
+    evoLayout.Padding = UDim.new(0, 2)
+    evoLayout.SortOrder = Enum.SortOrder.LayoutOrder
+    local function renderEvoList()
+        for _, child in ipairs(evoList:GetChildren()) do
+            if child:IsA("TextButton") then child:Destroy() end
+        end
+        local auto = Instance.new("TextButton", evoList)
+        auto.Size, auto.Text = UDim2.new(1, -6, 0, 24), "อัตโนมัติ (ตัวพร้อมสุด)"
+        auto.Font, auto.TextSize = Enum.Font.Gotham, 10
+        auto.TextColor3, auto.BackgroundColor3 = Color3.new(1, 1, 1), Color3.fromRGB(55, 15, 15)
+        auto.ZIndex = 31
+        auto.MouseButton1Click:Connect(function()
+            EVO_TARGET = ""
+            evoPick.Text = "  Evo อัตโนมัติ (เลือกตัวพร้อมสุด)"
+            evoList.Visible = false
+            saveSettings()
+        end)
+        for _, item in ipairs(EvoPicker.items) do
+            local b = Instance.new("TextButton", evoList)
+            b.Size, b.Text = UDim2.new(1, -6, 0, 24), item.text
+            b.Font, b.TextSize = Enum.Font.Gotham, 10
+            b.TextColor3, b.BackgroundColor3 = Color3.new(1, 1, 1), Color3.fromRGB(35, 35, 35)
+            b.TextXAlignment, b.ZIndex = Enum.TextXAlignment.Left, 31
+            b.MouseButton1Click:Connect(function()
+                EVO_TARGET = item.uuid
+                evoPick.Text = "  " .. item.text
+                evoList.Visible = false
+                saveSettings()
+                if setStatus then setStatus("เลือก Evo: " .. item.text) end
+            end)
+        end
+        evoList.CanvasSize = UDim2.fromOffset(0, (#EvoPicker.items + 1) * 26)
+        if EVO_TARGET ~= "" then
+            for _, item in ipairs(EvoPicker.items) do
+                if item.uuid == EVO_TARGET then evoPick.Text = "  " .. item.text break end
+            end
+        end
+    end
+    EvoPicker.render = renderEvoList
+    evoPick.MouseButton1Click:Connect(function()
+        evoList.Visible = not evoList.Visible
+        if evoList.Visible then renderEvoList() end
+    end)
 
     minBtn.MouseButton1Click:Connect(function()
         minimized = not minimized
@@ -628,6 +693,23 @@ local function ownedUnits()
         return svc.session.collection.collection_profile_data.owned_units
     end)
     return ok and list or {}
+end
+
+refreshEvoPicker = function()
+    EvoPicker.items = {}
+    for _, u in pairs(ownedUnits()) do
+        local data = Game.Units and Game.Units[u.unit_id]
+        local e = data and data.evolve
+        if data and e and e.evolve_unit and Game.Units[e.evolve_unit] then
+            local suffix = u.shiny and " [Shiny]" or ""
+            EvoPicker.items[#EvoPicker.items + 1] = {
+                uuid = u.uuid,
+                text = string.format("%s%s  →  %s", tostring(data.name or u.unit_id), suffix, tostring(Game.Units[e.evolve_unit].name or e.evolve_unit)),
+            }
+        end
+    end
+    table.sort(EvoPicker.items, function(a, b) return a.text:lower() < b.text:lower() end)
+    if EvoPicker.render then EvoPicker.render() end
 end
 
 local function snapshotUuids()
@@ -738,6 +820,120 @@ local function unitScore(u)
     end)
     local evo = tostring(u.unit_id):find("_evolved", 1, true) and 1 or 0
     return rank * 1e6 + evo * 1e5 + dps * 10 + (tonumber(u.level) or 0)
+end
+
+-------------------------------------------------------------------------------
+-- Evolution (พอร์ตแนวคิดจาก RobScript: ตรวจ owned_units + item/unit requirement)
+-------------------------------------------------------------------------------
+local EvoState = { last = 0, blocked = {}, busy = false }
+
+local function evoInventory()
+    local ok, svc = pcall(function()
+        return Game.Loader.load_client_service(nil, "ItemInventoryServiceClient")
+    end)
+    return ok and svc and svc.session and svc.session.inventory or nil
+end
+
+local function evoItemCount(id)
+    local inv = evoInventory()
+    if not inv then return 0 end
+    local ok, n = pcall(function() return inv:get_number_of_owned_item(id) end)
+    return ok and (tonumber(n) or 0) or 0
+end
+
+local function evoOwnedCount(list, id, shinyOnly)
+    local n = 0
+    for _, u in pairs(list or {}) do
+        if u.unit_id == id and (not shinyOnly or u.shiny == true) then n += 1 end
+    end
+    return n
+end
+
+local function evoTakedownReady(u, req)
+    if type(req) ~= "table" then return true end
+    local need = tonumber(req.amount or req.need or req.count or req.takedowns or req.kills)
+    if not need then return true end
+    local have = tonumber(u.total_takedowns or u.takedown_count or u.total_kills or u.kill_count) or 0
+    return have >= need
+end
+
+local function evoRequirements(u, data, all)
+    local e = data and data.evolve
+    if type(e) ~= "table" or not e.evolve_unit then return nil end
+    local req = u.shiny and e.shiny or e.normal
+    req = req or e
+    local missing = {}
+    for _, item in pairs(req.item_requirement or {}) do
+        local id, need = item.item_id or item.id, tonumber(item.amount) or 1
+        if id then
+            local have = evoItemCount(id)
+            if have < need then missing[#missing + 1] = string.format("item %s %d/%d", tostring(id), have, need) end
+        end
+    end
+    for _, item in pairs(req.unit_requirement or {}) do
+        local id, need = item.unit_id or item.id, tonumber(item.amount) or 1
+        local have = evoOwnedCount(all, id, item.shiny == true)
+        -- source หักตัวต้นทางออกจากจำนวนสำเนาที่ต้องหา เหมือน RobScript
+        local required = need - ((id == u.unit_id and (not item.shiny or u.shiny)) and 1 or 0)
+        if have < required then
+            missing[#missing + 1] = string.format("unit %s %d/%d", tostring(id), math.max(0, have), math.max(0, required))
+        end
+    end
+    if not evoTakedownReady(u, req.takedown or req.takedowns or req.kills) then
+        missing[#missing + 1] = "takedown ยังไม่ครบ"
+    end
+    return { to = e.evolve_unit, data = req, missing = missing }
+end
+
+local function readyEvolution()
+    if not Game.Units then return nil end
+    local all = ownedUnits()
+    local equipped = {}
+    for _, e in ipairs(equippedUnits()) do equipped[e.uuid] = true end
+    local best
+    for _, u in pairs(all) do
+        local data = Game.Units[u.unit_id]
+        local ed = data and data.evolve
+        local selected = EVO_TARGET ~= "" and u.uuid == EVO_TARGET
+        if data and ed and ed.evolve_unit and Game.Units[ed.evolve_unit]
+            and (selected or not equipped[u.uuid]) and not u._locked and not u.locked
+            and not u._equipped_relic and (selected or not u.equipped)
+            and not u.trait
+            and not (type(u.traits) == "table" and next(u.traits) ~= nil) then
+            local r = evoRequirements(u, data, all)
+            if r and #r.missing == 0 and not EvoState.blocked[u.uuid] then
+                local score = unitScore(u) + 100000
+                if not best or score > best.score then
+                    best = { unit = u, from = u.unit_id, to = r.to, score = score }
+                end
+            end
+        end
+    end
+    return best
+end
+
+local function autoEvolveLobby()
+    if not AUTO_EVOLVE or not inLobby() or EvoState.busy or os.clock() - EvoState.last < 8 then return false end
+    local pick = readyEvolution()
+    if not pick then return false end
+    EvoState.busy, EvoState.last = true, os.clock()
+    local before = evoOwnedCount(ownedUnits(), pick.to)
+    say("พบ Evo พร้อม: " .. tostring(pick.from) .. " -> " .. tostring(pick.to))
+    local ok = fire("evolve_unit", pick.unit.uuid)
+    task.wait(2)
+    local after = evoOwnedCount(ownedUnits(), pick.to)
+    EvoState.busy = false
+    if ok and after > before then
+        EvoState.blocked[pick.unit.uuid] = true
+        if EVO_TARGET == pick.unit.uuid then EVO_TARGET = "" saveSettings() end
+        if refreshEvoPicker then refreshEvoPicker() end
+        sendWebhook("target", "Evo สำเร็จ", tostring(pick.from) .. " → " .. tostring(pick.to), 10181046)
+        say("Evo สำเร็จ: " .. tostring(pick.to))
+        return true
+    end
+    EvoState.blocked[pick.unit.uuid] = true
+    warn("[FD] Evo ไม่สำเร็จหรือ server ยังไม่อัปเดต: " .. tostring(pick.from))
+    return false
 end
 
 local function equipBestTeam()
@@ -1041,7 +1237,83 @@ local function joinStage()
 end
 
 -- ===== ระบบวางยูนิตอัตโนมัติ (ดัดแปลงจาก RobScript Match.*) =====
-local Place = { samples = {}, cands = {}, refused = {}, noSpot = {}, placeFail = {}, ready = false }
+-- Match = ตารางเดียวกับ Place (ชื่อตามระบบ src): Match.refused / Match.noSpot / Match.bestSpot / Match.place
+local Place = {
+    samples = {}, cands = {}, ready = false, matchId = 0, totalWeight = 1,
+    refused = {},   -- "x,z" -> เวลาที่เกมปฏิเสธจุดนั้น (หมดอายุ 90 วิ)
+    noSpot = {},    -- uuid -> { n = จำนวนครั้งที่หาจุดไม่ได้, t = เวลา }
+    placeFail = {}, pending = {}, sold = {}, spotCache = {}, upFail = {},
+    cap = nil, capAt = 0, failStreak = 0,
+    coverCache = {}, escalated = false, placeStreak = 0,
+}
+local Match = Place
+
+-- ===== จุดที่เกมปฏิเสธ จำไว้ต่อแผนที่ (ข้ามแมตช์/ข้ามการวาร์ป) =====
+local REFUSED_FILE = SAVE_FOLDER .. "/refused.json"
+local RefusedStore = {} -- mapKey -> { ["x,z"] = จำนวนครั้งที่ถูกปฏิเสธ }
+local function loadRefused()
+    pcall(function()
+        if readfile and isfile and isfile(REFUSED_FILE) then
+            local d = HttpService:JSONDecode(readfile(REFUSED_FILE))
+            if type(d) == "table" then RefusedStore = d end
+        end
+    end)
+end
+local function saveRefused()
+    pcall(function()
+        if writefile then
+            if makefolder and isfolder and not isfolder(SAVE_FOLDER) then makefolder(SAVE_FOLDER) end
+            writefile(REFUSED_FILE, HttpService:JSONEncode(RefusedStore))
+        end
+    end)
+end
+loadRefused()
+local function currentMapKey()
+    local ok, id = pcall(function()
+        local ld = Game.Loader.LevelData
+        return tostring(ld.id or ld.name or ld.level)
+    end)
+    return ok and id or tostring(game.PlaceId)
+end
+
+-- ===== Layout ต่อแผนที่ (เรียนรู้จากผลแมตช์ แบบเดียวกับที่ RobScript ลดระดับเมื่อแพ้) =====
+--   1 เร็ว (ยิงตั้งแต่ต้นถนน) -> 2 กระจายตามถนน -> 3 kill box ท้ายถนน (ปลอดภัยสุด)
+--   แพ้ = ขยับไปแบบที่ปลอดภัยขึ้น 1 ขั้น | ชนะติด 3 ครั้ง = ลองแบบที่เร็วขึ้น 1 ขั้น
+local LAYOUT_FILE = SAVE_FOLDER .. "/layout.json"
+local LayoutStore = {}
+pcall(function()
+    if readfile and isfile and isfile(LAYOUT_FILE) then
+        local d = HttpService:JSONDecode(readfile(LAYOUT_FILE))
+        if type(d) == "table" then LayoutStore = d end
+    end
+end)
+local function saveLayout()
+    pcall(function()
+        if writefile then
+            if makefolder and isfolder and not isfolder(SAVE_FOLDER) then makefolder(SAVE_FOLDER) end
+            writefile(LAYOUT_FILE, HttpService:JSONEncode(LayoutStore))
+        end
+    end)
+end
+function Match.layoutLevel()
+    local e = LayoutStore[Place.mapKey or ""]
+    return e and math.clamp(tonumber(e.lvl) or 2, 1, 3) or 2
+end
+function Match.recordResult(won)
+    local mk = Place.mapKey or ""
+    local e = LayoutStore[mk] or { lvl = 2, streak = 0 }
+    e.lvl = math.clamp(tonumber(e.lvl) or 2, 1, 3)
+    if won then
+        e.streak = (tonumber(e.streak) or 0) + 1
+        if e.streak >= 3 and e.lvl > 1 then e.lvl -= 1 e.streak = 0 end
+    else
+        e.lvl = math.min(3, e.lvl + 1)
+        e.streak = 0
+    end
+    LayoutStore[mk] = e
+    saveLayout()
+    print(string.format("[FD] layout แผนที่ %s -> %d (%s)", mk, e.lvl, won and "ชนะ" or "แพ้"))
+end
 
 -- สร้างจุดตัวอย่างตามถนนทุก lane (Match.buildPath)
 local function buildPath()
@@ -1060,13 +1332,16 @@ local function buildPath()
                 local len = (b - a).Magnitude
                 local n = math.max(1, math.floor(len / 2))
                 for j = 0, n - 1 do
-                    Place.samples[#Place.samples + 1] = { pos = a:Lerp(b, j / n), prog = (acc + len * j / n) / math.max(1, total), lane = lane.Name }
+                    Place.samples[#Place.samples + 1] = { pos = a:Lerp(b, j / n), prog = (acc + len * j / n) / math.max(1, total), lane = lane.Name, len = total }
                 end
                 acc += len
             end
-            if pts[#pts] then Place.samples[#Place.samples + 1] = { pos = pts[#pts], prog = 1, lane = lane.Name } end
+            if pts[#pts] then Place.samples[#Place.samples + 1] = { pos = pts[#pts], prog = 1, lane = lane.Name, len = total } end
         end
     end
+    local tw = 0
+    for _, sp in ipairs(Place.samples) do tw += 1 + 2 * sp.prog * sp.prog end
+    Place.totalWeight = math.max(1, tw)
     return #Place.samples > 0
 end
 
@@ -1118,6 +1393,13 @@ local function setupChecks()
 end
 
 local function spotKey(p) return string.format("%d,%d", math.floor(p.X + 0.5), math.floor(p.Z + 0.5)) end
+local function refusedNow(pos)
+    local k = spotKey(pos)
+    local t = Place.refused[k]
+    if t ~= nil and os.clock() - t < 90 then return true end
+    local m = RefusedStore[Place.mapKey or ""]
+    return m ~= nil and (m[k] or 0) >= 2 -- ถูกปฏิเสธซ้ำ 2 ครั้งขึ้นไปบนแผนที่นี้ = จำถาวร
+end
 
 local function myUnits()
     local out = {}
@@ -1130,12 +1412,29 @@ local function myUnits()
     return out
 end
 
+-- src แยก "ยูนิตในทีม" ออกจาก "จำนวนสำเนาที่วางบนสนาม" ด้วย Match.count(uuid)
+local function unitCountByUuid(uuid, mine)
+    local n = 0
+    for _, u in ipairs(mine or myUnits()) do
+        local st = u:FindFirstChild("_stats")
+        local uu = st and st:FindFirstChild("uuid")
+        if uu and uu.Value == uuid then n += 1 end
+    end
+    return n
+end
+
+local function unitSpawnCap(data)
+    -- spawn_cap คือชื่อเดียวกับ Units.field(id, "spawn_cap") ใน src
+    local cap = tonumber(data and (data.spawn_cap or data.max_placement or data.placement_cap or data.cap))
+    return math.max(1, math.floor(cap or FIELD_MAX))
+end
+
 -- ตรวจว่าจุดวางได้ (Match.valid): raycast ลงพื้น + PlacementCore + ไม่ทับถนน/ยูนิตอื่น
 local function validSpot(p, unitData, mine)
     local hit = Game.PC.raycast(p + Vector3.new(0, 40, 0), Vector3.new(0, -120, 0))
     if not hit or not Game.PC.is_valid_raycast_hit(hit.Instance, unitData) then return nil end
     local pos = hit.Position
-    if Place.refused[spotKey(pos)] then return nil end
+    if refusedNow(pos) then return nil end
     local r = (tonumber(unitData.override_hitbox_radius) or 1.5) + 0.25
     Place.probe.Size = Vector3.new(r * 2, 2.5, r * 2)
     Place.probe.CFrame = CFrame.new(pos + Vector3.new(0, 1.35, 0))
@@ -1175,36 +1474,237 @@ local function coverCounts(mine)
     return cov
 end
 
--- เลือกจุดวาง:
---  * ยูนิตโจมตี: จุดที่คะแนนครอบคลุมถนนสูงสุด โดยท้ายถนนมีน้ำหนักมาก (prog^2) และจุดที่มียูนิตครอบคลุมแล้วถูกลดคะแนน
---    -> ตัวถัดไปขยับไปคลุมช่วงที่ยังโล่ง แต่ยังรวมแน่นช่วงท้ายถนนที่ศัตรูต้องผ่าน
---  * ยูนิตฟาร์ม: เลือกจุดที่ใช้ได้แต่คะแนนต่ำสุด เก็บจุดดีไว้ให้ยูนิตโจมตี
-local function bestSpot(unit, mine)
-    local farm = isFarm(unit.id)
-    local range = unitRange(unit.data)
-    local cov = coverCounts(mine)
-    local bestPos, bestScore
-    local n = 0
-    for _, c in ipairs(Place.cands) do
-        local pos = validSpot(c, unit.data, mine)
-        n += 1
-        if n % 40 == 0 then task.wait() end
-        if pos then
-            local fp, score = flat(pos), 0
-            for i, s in ipairs(Place.samples) do
-                if (flat(s.pos) - fp).Magnitude <= range then
-                    score += (1 + 2 * s.prog * s.prog) / (1 + 0.35 * cov[i])
-                end
-            end
-            if farm then
-                if not bestScore or score < bestScore then bestPos, bestScore = pos, score end
-            elseif score > 0 and (not bestScore or score > bestScore) then
-                bestPos, bestScore = pos, score
+-- คะแนนครอบคลุมถนนของจุด/ระยะ (ใช้ตอนประเมินอัปเกรดของยูนิตที่วางอยู่แล้ว)
+--  * ท้ายถนนมีน้ำหนักมาก (prog^2)
+--  * wmul = น้ำหนักรายจุดตัวอย่างจากสถานการณ์ (ศัตรูอยู่ตรงนั้น / layout / ต้องขยับลึกขึ้น / เฝ้าก่อนฐาน / ขวางตัวที่หลุด / บอส)
+--  * จุดที่มียูนิตครอบคลุมแล้วถูกลดคะแนน (cov) -> ตัวถัดไปขยับไปคลุมช่วงที่ยังโล่ง
+--  * selfRange = ระยะปัจจุบันของยูนิตที่วางอยู่แล้ว (หักตัวมันเองออกจาก cov)
+local function scoreAt(pos, range, cov, wmul, selfRange)
+    local fp, score = flat(pos), 0
+    for i, s in ipairs(Place.samples) do
+        local d = (flat(s.pos) - fp).Magnitude
+        if d <= range then
+            local c = cov[i] or 0
+            if selfRange and d <= selfRange then c = math.max(0, c - 1) end
+            local w = (1 + 2 * s.prog * s.prog) * (wmul and wmul[i] or 1)
+            score += w / (1 + 0.35 * c)
+        end
+    end
+    return score
+end
+
+-- รายชื่อจุดตัวอย่างบนถนนที่ผู้สมัครตัวที่ ci ยิงถึงที่ระยะ range (คำนวณครั้งเดียวต่อแผนที่/ระยะ แล้วแคชไว้)
+-- ทำให้ bestSpot เร็วขึ้นมาก: จากเดิมวนทุกจุดตัวอย่างต่อผู้สมัคร เหลือวนเฉพาะจุดที่ยิงถึง
+local function candCover(ci, pos, range)
+    local rk = math.floor(range * 2)
+    local bucket = Place.coverCache[rk]
+    if not bucket then bucket = {} Place.coverCache[rk] = bucket end
+    local list = bucket[ci]
+    if not list then
+        list = {}
+        local fp = flat(pos)
+        for i, s in ipairs(Place.samples) do
+            if (flat(s.pos) - fp).Magnitude <= range then list[#list + 1] = i end
+        end
+        bucket[ci] = list
+    end
+    return list
+end
+
+local function scoreList(list, cov, wmul)
+    local score = 0
+    for _, i in ipairs(list) do
+        local s = Place.samples[i]
+        score += (1 + 2 * s.prog * s.prog) * (wmul and wmul[i] or 1) / (1 + 0.35 * (cov[i] or 0))
+    end
+    return score
+end
+
+-- คะแนนเสริมที่พอร์ตจาก Match.bestSpot ของ src ให้เข้ากับข้อมูลที่ไฟล์นี้มีจริง
+-- src จะแยก control/fast/kill-zone ก่อนค่อยใช้ coverage ปกติ; ฟังก์ชันนี้ทำหน้าที่
+-- เป็นชั้นเดียวกันโดยใช้ layout, road density และตำแหน่งศัตรูจาก Economy.snapshot()
+local function sourceSpotBonus(pos, range, ctx, farm)
+    if farm or not ctx or #Place.samples == 0 then return 0 end
+    local fp = flat(pos)
+    local bonus, covered, late, early, danger = 0, 0, 0, 0, 0
+    local enemy = ctx.enemies or {}
+    local front = tonumber(enemy.front) or 0
+    local density = enemy.dens or {}
+    for i, s in ipairs(Place.samples) do
+        if (flat(s.pos) - fp).Magnitude <= range then
+            covered += 1
+            if s.prog >= 0.6 then late += 1 end
+            if s.prog <= 0.35 then early += 1 end
+            if density[i] and density[i] > 0 then danger += density[i] end
+        end
+    end
+    if covered == 0 then return -1000 end
+
+    -- Match.style == fast: คุมช่วงต้นถนนเพื่อเก็บศัตรูตั้งแต่ทางเข้า
+    if ctx.layout == 1 then bonus += early * 0.9 end
+    -- kill-zone ของไฟล์นี้ต้องอยู่ด้านหลัง/ถอยจากฐาน ไม่ใช่จุดที่ชิดหน้าฐาน
+    if ctx.layout == 3 or ctx.boss then bonus += early * 1.25 + danger * 0.7 end
+    if ctx.plan == "mid" then
+        -- Mystic ดาเมจตัวแรกตั้งกลางทางเพื่อให้ครอบคลุมช่วงต้นและช่วงกลาง
+        bonus += math.max(0, covered - math.abs((late - early) - covered * 0.1) * 0.1)
+    elseif ctx.plan == "late" then
+        -- หลังมี core แล้ว ตัวซ้ำและบัพให้อยู่ถอยจากหน้าฐานเป็นหลัก
+        bonus += early * 1.8
+    end
+    -- Match.controlSpot / Match.holdSpot: ถ้ามีศัตรูอยู่ ให้ย้ายจุดไปช่วงหน้าหัวแถว
+    if front > 0 then
+        local nearFront = math.max(0, 1 - math.abs((late > 0 and 0.8 or 0) - front) * 2)
+        if ctx.leak or ctx.deepen then
+            bonus += nearFront * 12
+        else
+            bonus += nearFront * 3
+        end
+    end
+    -- guard/last-line: หลังวาง core แล้วต้องมีจุดยิงช่วงก่อนฐานเสมอ
+    if ctx.guardNeed then
+        local guardFrom = 0.75 -- ค่าเดียวกับ ECON.GUARD_FROM ซึ่งประกาศหลัง bestSpot
+        for _, s in ipairs(Place.samples) do
+            if s.prog >= guardFrom and (flat(s.pos) - fp).Magnitude <= range then
+                bonus += 8
+                break
             end
         end
     end
+    return bonus
+end
+
+-- ยูนิตสายสนับสนุน/คุมเกม (ไม่มีดาเมจเอง ไม่ใช่ฟาร์ม): ไปยืนที่ที่ตัวดาเมจของเราอยู่ในระยะมากที่สุด
+local function isSupportUnit(data)
+    local up = type(data.upgrade) == "table" and data.upgrade[#data.upgrade] or nil
+    local dmg = tonumber(up and up.damage) or tonumber(data.damage) or 0
+    return dmg <= 0
+end
+
+local function isMysticDamage(id, data)
+    local rarity = tostring(data and data.rarity or ""):lower()
+    return (rarity == "mythic" or rarity == "mystic") and not isFarm(id) and not isSupportUnit(data)
+end
+
+local function nearestRoadProgress(pos)
+    local best, dist = 0, math.huge
+    for _, s in ipairs(Place.samples) do
+        local d = (flat(s.pos) - flat(pos)).Magnitude
+        if d < dist then dist, best = d, s.prog end
+    end
+    return best
+end
+
+-- ในเกมนี้ค่า prog สูงอยู่ใกล้หน้าฐานมากกว่า ดังนั้นโหมด late/kill-zone
+-- ต้องใช้ค่ากลับด้านเพื่อวางถอยออกจากฐาน ไม่ให้ยูนิตกองชิดหน้าฐาน
+local function backFromBaseProgress(pos)
+    return 1 - nearestRoadProgress(pos)
+end
+
+-- Match.bestSpot: หาจุดวางที่ดีที่สุดของยูนิตหนึ่งตัว
+--  * ตัวดาเมจ: จุดที่ครอบคลุมถนนตาม layout/สถานการณ์ได้ดีที่สุด (layout อยู่ใน wmul: เร็ว/กระจาย/kill box)
+--  * ตัวฟาร์ม: จุดที่ใช้ได้แต่คะแนนต่ำสุด (ไม่แย่งจุดดีของตัวดาเมจ)
+--  * ตัวสนับสนุน: จุดที่ตัวดาเมจของเราอยู่ในระยะรวม dps มากที่สุด
+--  * จุดที่เกมเคยปฏิเสธอยู่ใน Match.refused (หมดอายุ 90 วิ) และใน RefusedStore ต่อแผนที่
+-- ผลลัพธ์แคชไว้ 6 วิ (ต่อ uuid) และใช้ซ้ำถ้าจำนวนยูนิตในสนามและโหมดไม่เปลี่ยน
+-- ระบบ placement หลักอยู่ใน sourceBestSpot ด้านล่าง ซึ่งพอร์ตลำดับจาก RobScript
+
+-- Match.bestSpot ใช้ sourceBestSpot จาก flow ของ RobScript โดยตรง
+
+-- ===== Active placement port จาก src Match.bestSpot =====
+-- ลำดับเดียวกับต้นฉบับ: control/hold -> layout/kill-zone -> fast -> fallback
+-- ใช้เฉพาะ adapter ของไฟล์นี้แทน Units/Brain/Simulator ที่อยู่ใน source เดิม
+local function sourcePickSpot(unit, mine, ctx, scorer)
+    local bestPos, bestScore
+    for ci, candidate in ipairs(Place.cands) do
+        local pos = validSpot(candidate, unit.data, mine)
+        if pos then
+            local score = scorer(pos, ci)
+            if score and (not bestScore or score > bestScore) then
+                bestPos, bestScore = pos, score
+            end
+        end
+        if ci % 40 == 0 then task.wait() end
+    end
     return bestPos, bestScore
 end
+
+local function sourceBestSpot(unit, mine, ctx)
+    local now = os.clock()
+    local mode = ctx and ctx.mode or "source"
+    local cache = Place.spotCache[unit.uuid]
+    if cache and cache.n == #mine and cache.mode == mode and now - cache.t < 4 then
+        if cache.pos and not refusedNow(cache.pos) then return cache.pos, cache.score end
+        if not cache.pos then return nil end
+    end
+
+    local farm = isFarm(unit.id)
+    local support = not farm and isSupportUnit(unit.data)
+    local range = unitRange(unit.data)
+    local cov = ctx and ctx.cov or coverCounts(mine)
+    local wmul = ctx and ctx.wmul or nil
+    local function remember(pos, score)
+        Place.spotCache[unit.uuid] = { n = #mine, t = now, pos = pos, score = score, mode = mode }
+        return pos, score
+    end
+
+    -- src controlSpot: ตัวดาเมจตัวแรกคุมช่วงกลางทาง ไม่แย่งจุดท้ายกับตัวหลัก
+    if not farm and not support and ctx and ctx.plan == "mid" then
+        local pos, score = sourcePickSpot(unit, mine, ctx, function(p, ci)
+            local prog = nearestRoadProgress(p)
+            local cover = scoreList(candCover(ci, p, range), cov, wmul)
+            return cover + math.max(0, 30 - math.abs(prog - 0.5) * 100)
+        end)
+        if pos then return remember(pos, score) end
+    end
+
+    -- src holdSpot: ยูนิตบัพ/คุมเกมยืนในตำแหน่งที่หนุน attacker ได้ดีที่สุด
+    if support then
+        local attackers = {}
+        for _, u in ipairs(mine) do
+            pcall(function()
+                local id = u._stats.id.Value
+                local d = Game.Units[id]
+                if d and not isFarm(id) and not isSupportUnit(d) then
+                    local up = type(d.upgrade) == "table" and d.upgrade[#d.upgrade] or nil
+                    local dmg = tonumber(up and up.damage) or tonumber(d.damage) or 0
+                    local cd = tonumber(up and (up.attack_cooldown or up.cooldown)) or tonumber(d.attack_cooldown) or 1
+                    attackers[#attackers + 1] = { p = flat(u:GetPivot().Position), dps = dmg / math.max(cd, 0.5) }
+                end
+            end)
+        end
+        if #attackers > 0 then
+            local pos, score = sourcePickSpot(unit, mine, ctx, function(p)
+                local fp, v = flat(p), 0
+                for _, a in ipairs(attackers) do
+                    if (a.p - fp).Magnitude <= range then v += a.dps end
+                end
+                if ctx.plan == "late" then v += backFromBaseProgress(p) * 100 end
+                return v > 0 and v or nil
+            end)
+            if pos then return remember(pos, score) end
+        end
+    end
+
+    -- src kill-zone: stack damage behind the base-facing line once the core is ready
+    if not farm and ctx and ctx.plan == "late" then
+        local pos, score = sourcePickSpot(unit, mine, ctx, function(p, ci)
+            local back = backFromBaseProgress(p)
+            local cover = scoreList(candCover(ci, p, range), cov, wmul)
+            return cover + back * 80 + (back >= 0.7 and 30 or 0)
+        end)
+        if pos then return remember(pos, score) end
+    end
+
+    -- src fallback: farm/entry/กรณีไม่มี special spot ใช้ coverage ปกติ
+    local pos, score = sourcePickSpot(unit, mine, ctx, function(p, ci)
+        local base = scoreList(candCover(ci, p, range), cov, wmul)
+        if farm then return -base end
+        return base + sourceSpotBonus(p, range, ctx, false)
+    end)
+    return remember(pos, score)
+end
+
+Match.bestSpot = sourceBestSpot
 
 local function lookAt(pos)
     local nearest, d = nil, math.huge
@@ -1221,118 +1721,15 @@ local function prepareMatch()
     if not buildPath() then return false end
     buildCandidates()
     setupChecks()
-    Place.refused = {}
+    Place.refused, Place.noSpot, Place.placeFail, Place.pending = {}, {}, {}, {}
+    Place.sold, Place.spotCache, Place.upFail, Place.coverCache = {}, {}, {}, {}
+    Place.escalated = false
+    Place.cap, Place.failStreak = nil, 0
+    Place.placeStreak = 0
+    Place.matchId += 1
+    Place.mapKey = currentMapKey()
     Place.ready = true
     return true
-end
-
-local function placeUnits(noWait, limit)
-    if not prepareMatch() then say("ยังหาเส้นทางไม่เจอ") return end
-    say("กำลังวางยูนิตให้ครบทีม")
-    local placed = {}
-    local function refreshPlaced()
-        for _, u in ipairs(myUnits()) do
-            local st = u:FindFirstChild("_stats")
-            if st and st:FindFirstChild("uuid") then placed[st.uuid.Value] = true end
-        end
-    end
-    refreshPlaced()
-
-    local order = equippedUnits()
-    -- ลำดับสำคัญ: Mythic/Mystic และ Legendary ก่อน Epic/Common
-    -- เพื่อให้ตัวดาเมจหลักลงสนามและเริ่มอัปเกรดก่อน ไม่เสียเงินกับตัวระดับต่ำก่อน
-    table.sort(order, function(a, b)
-        local da, db = Game.Units[a.id], Game.Units[b.id]
-        local ra = unitPriority(a.id, da)
-        local rb = unitPriority(b.id, db)
-        local ta = unitPlacementTier(a.id, da)
-        local tb = unitPlacementTier(b.id, db)
-        if ta ~= tb then return ta > tb end
-        if ra ~= rb then return ra > rb end
-        local fa, fb = isFarm(a.id) and 0 or 1, isFarm(b.id) and 0 or 1
-        if fa ~= fb then return fa < fb end
-        return a.slot < b.slot
-    end)
-
-    local total, done, placedThisCall = #order, 0, 0
-    for index, unit in ipairs(order) do
-        if not alive() then return end
-        refreshPlaced()
-        if not placed[unit.uuid] then
-            -- เรียงลำดับให้ตัวสำคัญมาก่อน แต่ไม่ล็อกตัวอื่นถ้าจุดของตัวก่อนหน้าถูกปฏิเสธ
-            -- เพื่อไม่ให้ระบบค้างอยู่ที่ 1/6 และให้วางยูนิตที่เหลือต่อได้
-            local cost = tonumber(unit.data.cost) or 0
-            local tries = 0
-            -- รอบตรวจซ้ำก็ต้องรอเงินเหมือนรอบแรก ไม่เช่นนั้นจะข้ามยูนิตที่ยังซื้อไม่ได้
-            if noWait and money() < cost then
-                -- รอบนี้เงินยังไม่พอ ให้ autoUpgrade ทำงานก่อน แล้วค่อยลองวางรอบถัดไป
-                continue
-            end
-            while alive() and money() < cost and tries < 180 and not Workspace._DATA.GameFinished.Value do
-                tries += 1
-                task.wait(0.5)
-            end
-            if alive() and money() >= cost and not Workspace._DATA.GameFinished.Value then
-                local success = false
-                for attempt = 1, 8 do
-                    if not alive() or Workspace._DATA.GameFinished.Value then break end
-                    local pos, score = bestSpot(unit, myUnits())
-                    if not pos then
-                        task.wait(0.5)
-                    else
-                        local ok, res = fire(R.spawnUnit, unit.uuid, Game.Util.CFramePLV(pos, lookAt(pos)))
-                        if ok and res then
-                            -- รอ replication ของเซิร์ฟเวอร์ก่อนวางตัวถัดไป ป้องกันยิงคำสั่งติดกันจนหลุด
-                            local t0 = os.clock()
-                            while os.clock() - t0 < 5 and alive() do
-                                refreshPlaced()
-                                if placed[unit.uuid] then break end
-                                task.wait(0.15)
-                            end
-                            if placed[unit.uuid] then
-                                success = true
-                                done += 1
-                                placedThisCall += 1
-                                print(string.format("[FD] วาง %d/%d: %s ที่ %s (คะแนน %.1f)", done, total, tostring(unit.id), spotKey(pos), score or 0))
-                                break
-                            end
-                        end
-                        Place.refused[spotKey(pos)] = true
-                        task.wait(0.35)
-                    end
-                end
-                if not success then
-                    warn("[FD] ยังวางไม่ได้: " .. tostring(unit.id) .. " (uuid " .. tostring(unit.uuid) .. ")")
-                end
-            end
-        else
-            done += 1
-        end
-        -- เว้นจังหวะให้ระบบเกมอัปเดตจำนวนยูนิตและเงินก่อนคำสั่งถัดไป
-        task.wait(0.8)
-        if limit and placedThisCall >= limit then break end
-    end
-    refreshPlaced()
-    local remaining = 0
-    for _, unit in ipairs(order) do if not placed[unit.uuid] then remaining += 1 end end
-    if remaining == 0 then
-        say(string.format("วางยูนิตครบ %d/%d", total, total))
-    else
-        say(string.format("วางแล้ว %d/%d เหลือ %d ตัว จะลองซ้ำ", total - remaining, total, remaining))
-    end
-end
-
--- มียูนิตในทีมที่ยังไม่ได้วางในสนามไหม (ไว้ตรวจซ้ำระหว่างแมตช์)
-local function hasUnplaced()
-    local placed = {}
-    for _, u in ipairs(myUnits()) do
-        local st = u:FindFirstChild("_stats")
-        if st and st:FindFirstChild("uuid") then placed[st.uuid.Value] = true end
-    end
-    for _, unit in ipairs(equippedUnits()) do
-        if not placed[unit.uuid] then return true end
-    end
-    return false
 end
 
 -- ===== ระบบฟาร์ม (ดึงแนวคิดจาก RobScript: Units.isFarm / lastWaveCash / farm vs damage) =====
@@ -1362,48 +1759,6 @@ local function farmGain(data, idx)
     local cur = idx == 0 and (tonumber(data.farm_amount) or 0) or (tonumber(up[idx] and up[idx].farm_amount) or 0)
     local nxt = tonumber(up[idx + 1] and up[idx + 1].farm_amount) or cur
     return nxt - cur
-end
-
-local function autoUpgrade()
-    local remaining = math.max(0, totalWaves() - wave())
-    local list = myUnits()
-    -- อัปเกรดตัวหายากก่อน: Mystic/Mythic > Legendary > Epic > Common
-    table.sort(list, function(a, b)
-        local ida, idb = a._stats.id.Value, b._stats.id.Value
-        local da, db = Game.Units[ida], Game.Units[idb]
-        local ra = unitPriority(ida, da)
-        local rb = unitPriority(idb, db)
-        if ra ~= rb then return ra > rb end
-        -- ถ้าความหายากเท่ากัน ให้ฟาร์มก่อนเพื่อเร่งเศรษฐกิจ
-        local fa = isFarm(ida) and 0 or 1
-        local fb = isFarm(idb) and 0 or 1
-        return fa < fb
-    end)
-    -- ทำทีละ 1 action ตามแนวคิด src: วาง/อัปเกรดแล้วกลับไปประเมินใหม่
-    -- ป้องกันอัปเกรดตัวเดียวรวดเดียวจนตัวอื่นไม่ได้ลงสนาม
-    for _, u in ipairs(list) do
-        if not alive() then return end
-        local upgraded = false
-        pcall(function()
-            local st = u._stats
-            local id = st.id.Value
-            local data = Game.Units[id]
-            local idx = tonumber(st.upgrade.Value) or 0
-            local nextRow = data and data.upgrade and data.upgrade[idx + 1]
-            if not nextRow then return end
-            local cost = tonumber(nextRow.cost) or math.huge
-            if money() < cost then return end
-            if isFarm(id) then
-                -- ฟาร์ม: อัปเกรดเฉพาะเมื่อเวฟที่เหลือคืนทุนทัน
-                local gain = farmGain(data, idx)
-                if gain <= 0 or gain * remaining < cost then return end
-            end
-            local ok, res = fire(R.upgradeUnit, u)
-            if ok and res then upgraded = true end
-            task.wait(0.15)
-        end)
-        if upgraded then return end
-    end
 end
 
 -- เวฟสุดท้าย: ขายฟาร์มเอาเงินไปลงดาเมจ (ฟาร์มไม่จ่ายหลังเวฟนี้) เลือกตัวที่ลงทุนมากสุดก่อน
@@ -1471,7 +1826,28 @@ local function hookSkip()
     end)
 end
 
--- ===== Economy loop แบบ src: เลือก action ที่คุ้มที่สุดทีละ 1 รายการ =====
+-- ===== Economy (แนว src): สร้างตัวเลือกทั้งหมด -> ให้คะแนนความคุ้มค่า -> เลือก 1 action -> ทำ -> วนประเมินใหม่ =====
+-- ไม่มีการล็อกว่า "ต้องวางให้ครบก่อน" หรือ "ต้องอัปเกรดตัวเดียวจนเต็มก่อน" ทุกอย่างแข่งกันที่ค่า value (ประโยชน์ต่อเงิน 1 หน่วย)
+local ECON = {
+    SAVE_MAX_ETA  = 18,   -- ออมเงินรอของที่คุ้มที่สุดได้ไม่เกินกี่วินาที (ประมาณจากรายได้จริง)
+    SAVE_MAX_TIME = 25,   -- ออมเป้าหมายเดิมต่อเนื่องได้ไม่เกินกี่วินาที กันรอจนค้าง
+    SAVE_RATIO    = 1.35, -- ของที่แพงกว่าต้องคุ้มกว่าตัวที่ซื้อได้ตอนนี้กี่เท่า ถึงจะยอมรอ
+    FARM_WEIGHT   = 0.5,  -- น้ำหนักแปลง "กำไรเงินจากฟาร์ม" ให้เทียบกับ "ดาเมจ" ได้
+    SELL_REFUND   = 0.5,  -- ประมาณเงินคืนตอนขาย (ของ total_spent)
+    COVER_FLOOR   = 0.15, -- ยูนิตที่ครอบคลุมถนนน้อยมากยังมีค่าขั้นต่ำเล็กน้อย
+    SAFE_REACH    = 0.45, -- ศัตรูตายก่อนถึงช่วงนี้ของถนน = ปลอดภัย (ฟาร์มได้เต็มที่)
+    DANGER_REACH  = 0.7,  -- ศัตรูเดินเกินช่วงนี้ = อันตราย: เลิกลงทุนฟาร์ม ทุกอย่างลงดาเมจ
+    GUARD_AFTER   = 5,    -- วางครบกี่ตัวแล้วเริ่มบังคับให้มีตัวเฝ้าก่อนฐาน
+    GUARD_MIN     = 2,    -- ต้องมีตัวดาเมจอย่างน้อยกี่ตัวครอบคลุมช่วงก่อนฐาน
+    GUARD_FROM    = 0.75, -- "ช่วงก่อนฐาน" เริ่มที่ความคืบหน้าของถนนเท่าไร
+    BOSS_MAX      = 2,    -- เวฟสุดท้ายเหลือศัตรูไม่เกินกี่ตัว ถือเป็นโหมดตามบอส
+    SPOT_BUDGET   = 12,   -- เพิ่มจำนวน candidate ที่ตรวจต่อรอบ ลดเวลาค้างตอนเติมสนาม
+    FILL_TARGET    = 12,  -- ช่วงต้นเกมให้เร่งวางจนมี core ประมาณนี้ก่อนค่อยแข่งกับอัปเกรด
+    FAST_FILL      = true, -- ช่วงเร่งด่วนใช้จุดแรกที่ valid ไม่สแกนทั้งแผนที่
+}
+
+local Economy = { rate = 0 }
+
 local function unitDpsAt(data, idx)
     local row = idx == 0 and data or (data.upgrade and data.upgrade[idx])
     local dmg = tonumber(row and row.damage) or tonumber(data.damage) or 0
@@ -1479,65 +1855,354 @@ local function unitDpsAt(data, idx)
     return dmg / math.max(cd, 0.5)
 end
 
-local function enemyPressure()
-    local total = math.max(1, totalWaves())
-    local progress = math.clamp(wave() / total, 0, 1)
-    local enemies = 0
-    pcall(function()
-        local folder = Workspace:FindFirstChild("_ENEMIES") or Workspace:FindFirstChild("_enemies")
-        enemies = folder and #folder:GetChildren() or 0
-    end)
-    return math.clamp(progress + math.min(enemies, 20) * 0.02, 0, 1.5)
+local function rangeAt(data, idx)
+    local row = idx > 0 and data.upgrade and data.upgrade[idx] or nil
+    return tonumber(row and row.range) or tonumber(data.range) or unitRange(data)
 end
 
-local function economyAction()
-    if not prepareMatch() then return false end
+local function farmIncomeAt(data, idx)
+    if idx == 0 then return tonumber(data.farm_amount) or 0 end
+    local row = data.upgrade and data.upgrade[idx]
+    return tonumber(row and row.farm_amount) or 0
+end
+
+-- ตัวคูณความสำคัญเล็กน้อย: Bulby/CEO ก่อน ตามด้วยตัวหายาก (แค่ช่วยตัดสินเมื่อคะแนนใกล้กัน)
+local function prioMul(id, data)
+    if isMoneyPriorityUnit(id, data) then return 1.5 end
+    return 1 + math.min(unitPriority(id, data), 6) * 0.04
+end
+
+-- ยูนิตระยะสั้นได้ค่าน้อยลงช่วงท้ายด่าน (บอสเดินผ่านไปเร็ว)
+local function rangeFactor(ctx, r)
+    if ctx.left <= 3 then return math.clamp((tonumber(r) or 28) / 28, 0.6, 1.1) end
+    return 1
+end
+
+local function coverFactor(score)
+    return ECON.COVER_FLOOR + (score or 0) / math.max(1, Place.totalWeight or 1)
+end
+
+-- ศัตรูในสนาม: จำนวน / ตำแหน่งบนถนน (prog) / ระยะที่เหลือก่อนถึงปลายทาง / ความหนาแน่นรายจุดตัวอย่าง
+local function enemyModel()
+    local m = { count = 0, danger = 0, front = 0, frontIdx = nil, distLeft = 0, dens = {} }
+    local ns = #Place.samples
+    for i = 1, ns do m.dens[i] = 0 end
+    local folder = Workspace:FindFirstChild("_ENEMIES") or Workspace:FindFirstChild("_enemies")
+    if not folder or ns == 0 then return m end
+    local n, sumLeft = 0, 0
+    for _, e in ipairs(folder:GetChildren()) do
+        if n >= 40 then break end
+        pcall(function()
+            local p = flat(e:GetPivot().Position)
+            local bi, bd = nil, math.huge
+            for i, s in ipairs(Place.samples) do
+                local d = (flat(s.pos) - p).Magnitude
+                if d < bd then bi, bd = i, d end
+            end
+            if bi and bd < 25 then
+                n += 1
+                local s = Place.samples[bi]
+                if s.prog > m.front or not m.frontIdx then m.front, m.frontIdx = s.prog, bi end
+                if s.prog > 0.7 then m.danger += 1 end
+                sumLeft += (1 - s.prog) * (s.len or 0)
+                for k = math.max(1, bi - 4), math.min(ns, bi + 4) do
+                    m.dens[k] += 1 - math.abs(k - bi) * 0.15
+                end
+            end
+        end)
+    end
+    m.count = n
+    m.distLeft = n > 0 and sumLeft / n or 0
+    return m
+end
+
+-- อ่านสถานะปัจจุบันทั้งหมดครั้งเดียวต่อรอบ
+function Economy.snapshot()
+    local now = os.clock()
+    if Economy.matchId ~= Place.matchId then
+        Economy.matchId, Economy.rate, Economy.lastCash = Place.matchId, 0, nil
+        Economy.saveTarget, Economy.saveSince, Economy.lastMsg = nil, nil, nil
+    end
     local cash = money()
-    local left = math.max(0, totalWaves() - wave())
-    local pressure = enemyPressure()
+    if Economy.lastCash then
+        local dt = math.max(0.05, now - Economy.lastT)
+        Economy.rate = Economy.rate * 0.92 + (math.max(0, cash - Economy.lastCash) / dt) * 0.08
+    end
+    Economy.lastCash, Economy.lastT = cash, now
+
+    local total = math.max(1, totalWaves())
+    local w = wave()
     local mine = myUnits()
     local byUuid = {}
+    local countsByUuid = {}
     for _, u in ipairs(mine) do
         local st = u:FindFirstChild("_stats")
-        if st and st:FindFirstChild("uuid") then
-            byUuid[st.uuid.Value] = u
+        local uu = st and st:FindFirstChild("uuid")
+        if uu then
+            byUuid[uu.Value] = byUuid[uu.Value] or u
+            countsByUuid[uu.Value] = (countsByUuid[uu.Value] or 0) + 1
         end
     end
+    -- แผนวางแบบเร่งตามที่กำหนด: เงินก่อน -> Mystic ดาเมจกลางทาง -> ตัวอื่นท้ายทาง
+    local plan, moneyPending, hasCore = "late", false, false
+    for _, unit in ipairs(equippedUnits()) do
+        local data = Game.Units and Game.Units[unit.id]
+        local placedCount = countsByUuid[unit.uuid] or 0
+        if data then
+            if isMoneyPriorityUnit(unit.id, data) and placedCount == 0
+                and cash >= (tonumber(data.cost) or math.huge) then
+                moneyPending = true
+            end
+            if placedCount > 0 and isMysticDamage(unit.id, data) then
+                hasCore = true
+            end
+        end
+    end
+    if moneyPending then
+        plan = "money"
+    elseif not hasCore then
+        plan = "mid"
+    end
+    local em = enemyModel()
+    -- ความกดดัน: ความคืบหน้าด่าน + จำนวนศัตรู + ศัตรูที่ใกล้ถึงปลายทาง + ตำแหน่งหัวแถว
+    local stage = math.clamp(w / total, 0, 1)
+    local pressure = math.clamp(
+        0.35 * stage
+        + math.min(em.count, 25) / 25 * 0.5
+        + math.min(em.danger, 5) / 5 * 0.7
+        + (em.count > 0 and em.front * 0.3 or 0),
+        0, 1.5)
 
-    local candidates = {}
+    -- สนามเต็ม: ถึง FIELD_MAX หรือเกมปฏิเสธต่อเนื่องเมื่อถึงเพดานจริง (เรียนรู้เพดานเอง)
+    if Place.cap and (#mine < Place.cap or now - (Place.capAt or 0) > 60) then
+        Place.cap, Place.failStreak = nil, 0
+    end
+    local left = math.max(0, total - w)
+    local cov = coverCounts(mine)
+    local ns = #Place.samples
+
+    -- Defense in depth: ยูนิตของเราครอบคลุมถนนลึกแค่ไหน (reach) และมีตัวเฝ้าช่วงก่อนฐานกี่ตัว
+    local reach, guards = 0, 0
+    for i = 1, ns do
+        if cov[i] > 0 and Place.samples[i].prog > reach then reach = Place.samples[i].prog end
+    end
+    for _, u in ipairs(mine) do
+        pcall(function()
+            local id = u._stats.id.Value
+            if isFarm(id) then return end
+            local d = Game.Units[id]
+            if not d then return end
+            local r, p = unitRange(d), flat(u:GetPivot().Position)
+            for _, s in ipairs(Place.samples) do
+                if s.prog >= ECON.GUARD_FROM and (flat(s.pos) - p).Magnitude <= r then guards += 1 break end
+            end
+        end)
+    end
+    local deepen = em.count > 0 and em.front >= reach - 0.08                 -- ศัตรูมาถึงปลายช่วงที่เราครอบคลุม -> ตัวถัดไปไปลึกกว่าเดิม
+    local leak = em.count > 0 and #mine > 0 and reach > 0 and em.front > reach + 0.03 -- ศัตรูหลุดพ้นทุกตัวไปแล้ว -> วางขวางหน้ามัน
+    local guardNeed = #mine >= ECON.GUARD_AFTER and guards < ECON.GUARD_MIN
+    local boss = left == 0 and em.count > 0 and em.count <= ECON.BOSS_MAX    -- เวฟสุดท้ายเหลือแต่บอส -> ไปตรงที่บอสอยู่
+    local danger = em.count > 0 and em.front >= ECON.DANGER_REACH
+
+    -- Layout (ปรับตามผลแมตช์ก่อนหน้าของแผนที่นี้ ดู Match.recordResult):
+    --   1 = เร็ว (ยิงตั้งแต่ต้นถนน) | 2 = กระจายตามถนน | 3 = kill box ที่ท้ายถนน
+    -- ถ้าศัตรูหลุด/เดินลึกในแมตช์นี้ จะขยับเป็น kill box ตลอดที่เหลือของแมตช์
+    if leak or danger then Place.escalated = true end
+    local layout = Place.escalated and 3 or Match.layoutLevel()
+    local wmul = {}
+    for i = 1, ns do
+        local s = Place.samples[i]
+        local wv = 1 + 0.6 * math.min(em.dens[i], 6)
+        if layout == 1 then wv *= 1 + 3 * (1 - s.prog) * (1 - s.prog)
+        elseif layout == 3 and s.prog >= 0.7 then wv *= 4 end
+        if deepen and s.prog > reach then wv *= 3 end
+        if guardNeed and s.prog >= ECON.GUARD_FROM then wv *= 3 end
+        if leak and s.prog >= em.front and s.prog <= em.front + 0.18 then wv *= 6 end
+        if boss then
+            wv *= 1 + 4 * math.min(em.dens[i], 3)
+            if s.prog >= em.front - 0.05 then wv *= 2.5 end
+        end
+        wmul[i] = wv
+    end
+    local fastFill = ECON.FAST_FILL and #mine < ECON.FILL_TARGET
+    local mode = tostring(layout) .. ":" .. plan .. (deepen and "d" or "") .. (guardNeed and "g" or "") .. (leak and "l" or "") .. (boss and "b" or "") .. (fastFill and "f" or "")
+
+    return {
+        cash = cash, wave = w, total = total, left = left,
+        pressure = pressure, threat = 1 + 2 * pressure, enemies = em,
+        reach = reach, guards = guards, deepen = deepen, leak = leak, guardNeed = guardNeed, boss = boss, danger = danger,
+        wmul = wmul, mode = mode, layout = layout, plan = plan, fastFill = fastFill,
+        mine = mine, byUuid = byUuid, cov = cov, dens = em.dens,
+        fieldFull = #mine >= FIELD_MAX or (Place.cap ~= nil and #mine >= Place.cap),
+        placeStreak = Place.placeStreak or 0,
+        countsByUuid = countsByUuid,
+        spotBudget = ECON.SPOT_BUDGET, incomplete = false,
+    }
+end
+
+-- ===== Match.place: หาจุดที่ดีที่สุดก่อน แล้วค่อยเรียก spawn_unit =====
+function Match.place(unit, reason, ctx)
+    local mine = ctx and ctx.mine or myUnits()
+    local beforeCount = unitCountByUuid(unit.uuid, mine)
+    local pos, score = Match.bestSpot(unit, mine, ctx)
+    if not pos then
+        local ns = Place.noSpot[unit.uuid] or { n = 0, t = 0 }
+        ns.n += 1
+        ns.t = os.clock()
+        Place.noSpot[unit.uuid] = ns
+        return false, "nospot"
+    end
+    Place.pending[unit.uuid] = os.clock()
+    local ok, res = fire(R.spawnUnit, unit.uuid, Game.Util.CFramePLV(pos, lookAt(pos)))
+    if ok and res then
+        -- รอให้ยูนิตขึ้นในสนามจริง ก่อนประเมินรอบถัดไป (กันคำสั่งซ้ำ/เงินยังไม่ถูกหัก)
+        local t0 = os.clock()
+        while os.clock() - t0 < PLACE_CONFIRM_TIMEOUT and alive() do
+            if unitCountByUuid(unit.uuid) > beforeCount then break end
+            task.wait(0.05)
+        end
+        if unitCountByUuid(unit.uuid) > beforeCount then
+            Place.noSpot[unit.uuid], Place.placeFail[unit.uuid] = nil, 0
+            local mk = RefusedStore[Place.mapKey or ""]
+            if mk and mk[spotKey(pos)] then mk[spotKey(pos)] = nil saveRefused() end -- วางสำเร็จ = จุดนี้ใช้ได้ ลบออกจากรายการแบน
+            Place.spotCache = {} -- ยูนิตใหม่เปลี่ยน coverage ทุกจุด ให้ทุกตัวหาจุดใหม่
+            Place.pending[unit.uuid], Place.failStreak = nil, 0
+            Place.placeStreak = (Place.placeStreak or 0) + 1
+            print(string.format("[FD] วาง %s (%s) ที่ %s คะแนน %.1f", tostring(unit.id), tostring(reason), spotKey(pos), score or 0))
+            return true
+        end
+    end
+    -- เกมปฏิเสธ / ไม่ขึ้นในสนาม: จำจุดนี้ไว้ ไม่เลือกซ้ำ
+    Place.pending[unit.uuid] = nil
+    local key = spotKey(pos)
+    Place.refused[key] = os.clock()
+    -- จำจุดที่ถูกปฏิเสธต่อแผนที่ (ข้ามแมตช์/ข้ามการวาร์ป): นับเฉพาะตอนเงินพอและสนามยังไม่เต็ม ไม่ให้จุดดีถูกแบนเพราะเหตุอื่น
+    if money() >= (tonumber(unit.data.cost) or 0) and not (ctx and ctx.fieldFull) then
+        local mk = Place.mapKey or ""
+        RefusedStore[mk] = RefusedStore[mk] or {}
+        RefusedStore[mk][key] = (RefusedStore[mk][key] or 0) + 1
+        saveRefused()
+    end
+    Place.spotCache[unit.uuid] = nil
+    Place.placeFail[unit.uuid] = (Place.placeFail[unit.uuid] or 0) + 1
+    Place.failStreak = (Place.failStreak or 0) + 1
+    if Place.failStreak >= 3 and #mine >= FIELD_MAX and money() >= (tonumber(unit.data.cost) or 0) then
+        Place.cap, Place.capAt = FIELD_MAX, os.clock() -- ปฏิเสธต่อเนื่องเมื่อถึงเพดานสนามจริง
+    end
+    if Place.placeFail[unit.uuid] >= 3 then
+        Place.noSpot[unit.uuid] = { n = 3, t = os.clock() }
+    end
+    return false, "refused"
+end
+
+-- ===== สร้างตัวเลือกทั้งหมด =====
+-- ตัวเลือกแต่ละอันมี: kind (place/upgrade/sell), cost, value (ประโยชน์ต่อเงิน 1 หน่วย)
+--   ตัวดาเมจ: value = (dps ที่เพิ่ม x coverage ของถนน x ความกดดัน) / ราคา
+--   ตัวฟาร์ม: value = (กำไรเงินสุทธิ ณ จบด่าน / ราคา) x น้ำหนักเศรษฐกิจ (ลดลงเมื่อด่านกดดัน) แปลงเป็นหน่วยเดียวกับดาเมจ
+function Economy.options(ctx)
+    local opts, damageOpts, farmOpts, unplaced = {}, {}, {}, {}
+    local now = os.clock()
+
     for _, unit in ipairs(equippedUnits()) do
         local data = Game.Units and Game.Units[unit.id]
         if data then
-            local placed = byUuid[unit.uuid]
-            if not placed and #mine < TEAM_SIZE and (Place.noSpot[unit.uuid] or 0) < 3 then
-                local cost = tonumber(data.cost) or math.huge
-                if cash >= cost then
-                    local pos, cover = bestSpot(unit, mine)
-                    if pos then
-                        local baseGain = isFarm(unit.id) and farmGain(data, 0) * left or unitDpsAt(data, 0) * (1 + pressure * 2)
-                        local value = (math.max(0, baseGain) + (cover or 0) * 0.03 + unitPriority(unit.id, data) * 0.05) / math.max(1, cost)
-                        candidates[#candidates + 1] = { kind = "place", unit = unit, data = data, cost = cost, value = value, pos = pos, cover = cover }
+            local inst = ctx.byUuid[unit.uuid]
+            if inst then
+                -- อัปเกรดเลเวลถัดไป / อัปเกรดฟาร์ม (เฉพาะถ้าคืนทุนทัน)
+                pcall(function()
+                    local st = inst._stats
+                    local idx = tonumber(st.upgrade.Value) or 0
+                    local nextRow = data.upgrade and data.upgrade[idx + 1]
+                    if not nextRow then return end
+                    if Place.upFail[inst] and now - Place.upFail[inst] < 5 then return end
+                    local cost = tonumber(nextRow.cost)
+                    if not cost then return end
+                    local o = { kind = "upgrade", unit = unit, data = data, inst = inst, cost = cost, idx = idx }
+                    if isFarm(unit.id) then
+                        local gain = farmIncomeAt(data, idx + 1) - farmIncomeAt(data, idx)
+                        local net = gain * ctx.left - cost
+                        if gain <= 0 or net <= 0 then return end -- คืนทุนไม่ทัน
+                        if ctx.danger or ctx.leak then return end -- ศัตรูเดินลึก/หลุดแล้ว: ไม่ลงทุนฟาร์ม
+                        o.cashBenefit = net
+                        farmOpts[#farmOpts + 1] = o
                     else
-                        Place.noSpot[unit.uuid] = (Place.noSpot[unit.uuid] or 0) + 1
+                        local pos = inst:GetPivot().Position
+                        local r0, r1 = rangeAt(data, idx), rangeAt(data, idx + 1)
+                        local cf0 = coverFactor(scoreAt(pos, r0, ctx.cov, ctx.wmul, r0))
+                        local cf1 = coverFactor(scoreAt(pos, r1, ctx.cov, ctx.wmul, r0))
+                        local d0 = unitDpsAt(data, idx) * cf0 * rangeFactor(ctx, r0)
+                        local d1 = unitDpsAt(data, idx + 1) * cf1 * rangeFactor(ctx, r1)
+                        o.dmgBenefit = math.max(d1 - d0, d0 * 0.05) -- เผื่อแถวอัปเกรดที่ไม่มีตัวเลข damage
+                        damageOpts[#damageOpts + 1] = o
+                    end
+                    opts[#opts + 1] = o
+                end)
+            end
+            -- การมี instance อยู่แล้วไม่ได้แปลว่ายูนิตนั้นวางครบจำนวนแล้ว
+            -- src ใช้ Match.count(uuid) และยังสร้าง action วางซ้ำจนถึง spawn_cap
+            local placedCount = ctx.countsByUuid[unit.uuid] or 0
+            if placedCount < unitSpawnCap(data) and not Place.sold[unit.uuid] then
+                unplaced[#unplaced + 1] = { unit = unit, data = data, placedCount = placedCount }
+            end
+        end
+    end
+
+    -- วางยูนิตใหม่ (ตัดทิ้งทั้งหมดถ้าสนามเต็ม)
+    if not ctx.fieldFull then
+        local reach = ctx.cash + math.max(Economy.rate, 0) * ECON.SAVE_MAX_ETA
+        for _, e in ipairs(unplaced) do
+            local unit, data = e.unit, e.data
+            local uuid = unit.uuid
+            local pend = Place.pending[uuid]
+            local ns = Place.noSpot[uuid]
+            if ns and ns.n >= 3 and now - ns.t >= 15 then Place.noSpot[uuid], ns = nil, nil end -- ให้ลองใหม่ได้ (coverage เปลี่ยนแล้ว)
+            local blocked = (pend and now - pend < 4) or (ns and ns.n >= 3)
+            local cost = tonumber(data.cost) or math.huge
+            -- noSpot/รอเงินนานเกิน: ข้ามเฉพาะตัวนี้ ไม่บล็อกตัวอื่น
+            if not blocked and cost <= reach then
+                local o = { kind = "place", unit = unit, data = data, cost = cost }
+                local farm = isFarm(unit.id)
+                local usable = true
+                if farm then
+                    local income = farmIncomeAt(data, 0)
+                    if income <= 0 and isMoneyPriorityUnit(unit.id, data) then income = cost * 0.25 end
+                    local net = income * ctx.left - cost
+                    if ctx.danger or ctx.leak then
+                        usable = false -- ศัตรูเดินลึก/หลุดแล้ว: เงินทั้งหมดลงดาเมจ
+                    elseif net > 0 or (isMoneyPriorityUnit(unit.id, data) and ctx.left >= 3) then
+                        o.cashBenefit = math.max(net, cost * 0.1)
+                    else
+                        usable = false -- ฟาร์มคืนทุนไม่ทัน ไม่วาง
                     end
                 end
-            elseif placed then
-                local st = placed._stats
-                local idx = tonumber(st.upgrade.Value) or 0
-                local nextRow = data.upgrade and data.upgrade[idx + 1]
-                if nextRow then
-                    local cost = tonumber(nextRow.cost) or math.huge
-                    if cash >= cost then
-                        local gain
-                        if isFarm(unit.id) then
-                            gain = farmGain(data, idx) * left
-                            if gain <= 0 or gain < cost then gain = -1 end
-                        else
-                            gain = (unitDpsAt(data, idx + 1) - unitDpsAt(data, idx)) * (1 + pressure * 2)
-                        end
-                        local value = (math.max(0, gain) + unitPriority(unit.id, data) * 0.05) / math.max(1, cost)
-                        if gain >= 0 then
-                            candidates[#candidates + 1] = { kind = "upgrade", unit = placed, data = data, cost = cost, value = value }
+                if usable then
+                    -- ต้องรู้จุดวางก่อน (ทั้งตัวฟาร์มและตัวดาเมจ) ใช้แคชถ้ามี
+                    local c = Place.spotCache[uuid]
+                    local fresh = c and c.n == #ctx.mine and c.mode == ctx.mode and now - c.t < 6
+                    local skip = false
+                    if not fresh then
+                        if ctx.spotBudget > 0 then ctx.spotBudget -= 1 else skip, ctx.incomplete = true, true end
+                    end
+                    if not skip then
+                        local pos, score = Match.bestSpot(unit, ctx.mine, ctx)
+                        if pos then
+                            o.pos = pos
+                            if not farm then
+                                if isSupportUnit(data) then
+                                    o.dmgBenefit = (score or 0) * 0.25 -- ตัวสนับสนุน: ค่าตามดาเมจของตัวดาเมจที่มันอยู่ใกล้
+                                else
+                                    o.dmgBenefit = unitDpsAt(data, 0) * coverFactor(score) * rangeFactor(ctx, unitRange(data))
+                                end
+                                damageOpts[#damageOpts + 1] = o
+                            else
+                                farmOpts[#farmOpts + 1] = o
+                            end
+                            opts[#opts + 1] = o
+                        elseif not fresh then
+                            local n2 = Place.noSpot[uuid] or { n = 0, t = 0 }
+                            n2.n += 1
+                            n2.t = now
+                            Place.noSpot[uuid] = n2 -- นับ noSpot แล้วไปประเมินตัวอื่นต่อ
                         end
                     end
                 end
@@ -1545,39 +2210,181 @@ local function economyAction()
         end
     end
 
-    table.sort(candidates, function(a, b)
+    -- ให้คะแนน: ดาเมจ
+    local dmgRef = 0
+    for _, o in ipairs(damageOpts) do
+        o.value = (o.dmgBenefit * ctx.threat) / math.max(1, o.cost)
+        if o.value > dmgRef then dmgRef = o.value end
+    end
+    -- ให้คะแนน: ฟาร์ม (แปลงเป็นหน่วยเดียวกับดาเมจ; ด่านยิ่งกดดัน เศรษฐกิจยิ่งน้ำหนักน้อย)
+    local econW = math.clamp(1.4 - ctx.pressure, 0.15, 1.4)
+    for _, o in ipairs(farmOpts) do
+        local roi = o.cashBenefit / math.max(1, o.cost)
+        o.value = roi * econW * ECON.FARM_WEIGHT * (dmgRef > 0 and dmgRef or 1)
+        if o.kind == "place" and FARM_FIRST and ctx.wave <= 3 then o.value *= 1.3 end
+    end
+    for _, o in ipairs(opts) do
+        o.value = (o.value or 0) * prioMul(o.unit.id, o.data)
+        if o.kind == "place" then
+            if ctx.plan == "money" then
+                if isMoneyPriorityUnit(o.unit.id, o.data) then
+                    o.value *= 100 -- ตัวทำเงินต้องมาก่อน action อื่นที่ซื้อได้
+                else
+                    o.value *= 0.08
+                end
+            elseif ctx.plan == "mid" then
+                if isMysticDamage(o.unit.id, o.data) then o.value *= 12 end
+            elseif ctx.plan == "late" and not isFarm(o.unit.id) then
+                -- หลังมีตัวทำเงินและ core แล้ว เติม damage/buff สำเนาท้ายทางต่อ
+                o.value *= 3
+            end
+            -- ช่วงต้นด่านต้องเติมสำเนาลงสนามก่อน ไม่ปล่อยให้อัปเกรดตัวเดียวจนแพ้
+            if #ctx.mine < ECON.FILL_TARGET then
+                local missing = (ECON.FILL_TARGET - #ctx.mine) / ECON.FILL_TARGET
+                o.value *= 2.2 + missing * 1.8
+            end
+            if ctx.leak and not isFarm(o.unit.id) then o.value *= 2 end -- มีตัวหลุด: วางตัวใหม่ขวางหน้าก่อนอัปเกรด
+            if ctx.placeStreak >= 2 then
+                -- วางได้ไม่เกิน 2 action ติดกัน ถ้ามี upgrade ที่ซื้อได้ให้สลับไปอัปเกรด
+                o.value *= 0.12
+            end
+        end
+        if o.kind == "place" and o.value <= 0 then o.value = 1e-6 end -- กันค้าง: ยังไงก็ให้วางตัวที่เหลือได้เมื่อไม่มีอะไรดีกว่า
+    end
+
+    -- สนามเต็มแต่ยังมีตัวรอวาง: พิจารณาขาย/เปลี่ยนตัวที่อ่อนที่สุด
+    if ctx.fieldFull and #unplaced > 0 then
+        local bestNew
+        for _, e in ipairs(unplaced) do
+            if not isFarm(e.unit.id) then
+                local cost = tonumber(e.data.cost) or math.huge
+                local b = unitDpsAt(e.data, 0) * coverFactor(Place.totalWeight * 0.25)
+                if not bestNew or b > bestNew.b then bestNew = { e = e, b = b, cost = cost } end
+            end
+        end
+        if bestNew then
+            local weakest
+            for _, inst in ipairs(ctx.mine) do
+                pcall(function()
+                    local st = inst._stats
+                    local id = st.id.Value
+                    local d = Game.Units[id]
+                    if not d or d.unsellable then return end
+                    local idx = tonumber(st.upgrade.Value) or 0
+                    local spent = st:FindFirstChild("total_spent") and tonumber(st.total_spent.Value) or 0
+                    local refund = spent * ECON.SELL_REFUND
+                    if ctx.cash + refund < bestNew.cost then return end
+                    local sellable, keep = false, 0
+                    if isFarm(id) then
+                        keep = farmIncomeAt(d, idx) * ctx.left
+                        sellable = keep < refund * 0.8
+                    else
+                        local r = rangeAt(d, idx)
+                        keep = unitDpsAt(d, idx) * coverFactor(scoreAt(inst:GetPivot().Position, r, ctx.cov, ctx.wmul, r))
+                        sellable = keep * 1.5 < bestNew.b
+                    end
+                    if isMoneyPriorityUnit(id, d) and ctx.left > 1 then sellable = false end
+                    if sellable and (not weakest or keep < weakest.keep) then weakest = { inst = inst, id = id, keep = keep } end
+                end)
+            end
+            if weakest then
+                opts[#opts + 1] = {
+                    kind = "sell", unit = { id = weakest.id, uuid = weakest.inst._stats.uuid.Value },
+                    data = Game.Units[weakest.id], inst = weakest.inst, cost = 0,
+                    value = (bestNew.b * ctx.threat / math.max(1, bestNew.cost)) * 0.8,
+                    reason = "สนามเต็ม เปลี่ยนเป็น " .. tostring(bestNew.e.unit.id),
+                }
+            end
+        end
+    end
+    return opts
+end
+
+-- ===== Economy.decide: เลือก action ที่ดีที่สุดเพียงอันเดียว =====
+-- ถ้าตัวที่คุ้มที่สุดยังซื้อไม่ได้ แต่ใกล้พอและคุ้มกว่าตัวที่ซื้อได้ตอนนี้มาก -> ออมเงินรอ (ไม่เอาเงินไปผลาญกับของถูกที่คุ้มน้อย)
+function Economy.decide(ctx, opts)
+    if ctx.incomplete then return nil, "กำลังประเมินจุดวาง" end
+    table.sort(opts, function(a, b)
         if a.value ~= b.value then return a.value > b.value end
         return unitPriority(a.unit.id, a.data) > unitPriority(b.unit.id, b.data)
     end)
-    local action = candidates[1]
-    if not action then return false end
+    local bestAll = opts[1]
+    if not bestAll then return nil, nil end
+    local bestAff
+    for _, o in ipairs(opts) do
+        if o.cost <= ctx.cash then bestAff = o break end
+    end
+    if bestAff == bestAll then
+        Economy.saveTarget, Economy.saveSince = nil, nil
+        return bestAll
+    end
+    local now = os.clock()
+    local key = tostring(bestAll.kind) .. tostring(bestAll.unit.uuid or bestAll.unit.id)
+    if Economy.saveTarget ~= key then Economy.saveTarget, Economy.saveSince = key, now end
+    local eta = (bestAll.cost - ctx.cash) / math.max(Economy.rate, 0.01)
+    local saving = Economy.rate > 0.5 and eta <= ECON.SAVE_MAX_ETA and now - Economy.saveSince < ECON.SAVE_MAX_TIME
+        and not (ctx.leak or ctx.danger) -- ศัตรูเดินลึกแล้วไม่ออมเงิน ใช้ทันที
+    if not bestAff then return nil, "รอเงินซื้อ " .. tostring(bestAll.unit.id) end
+    if saving and bestAll.value >= bestAff.value * ECON.SAVE_RATIO then
+        return nil, string.format("ออมเงินรอ %s %s (อีก ~%.0f วิ)", bestAll.kind, tostring(bestAll.unit.id), eta)
+    end
+    return bestAff
+end
 
+-- ===== ลงมือทำ action ที่เลือก =====
+function Economy.act(action, ctx)
+    print(string.format("[FD] เลือก %s %s | คุ้ม %.5f ราคา %d | เงิน %d เวฟเหลือ %d กดดัน %.2f ศัตรู %d | ครอบคลุมถึง %.2f หัวแถว %.2f เฝ้า %d layout/โหมด[%s]",
+        action.kind, tostring(action.unit.id), action.value, action.cost, ctx.cash, ctx.left, ctx.pressure, ctx.enemies.count,
+        ctx.reach, ctx.enemies.front, ctx.guards, ctx.mode))
     if action.kind == "place" then
-        local ok, res = fire(R.spawnUnit, action.unit.uuid, Game.Util.CFramePLV(action.pos, lookAt(action.pos)))
-        if ok and res then
-            say("วาง " .. tostring(action.unit.id) .. " แล้วประเมินใหม่")
-            task.wait(0.25)
+        local ok = Match.place(action.unit, "economy", ctx)
+        if ok then say("วาง " .. tostring(action.unit.id) .. " แล้วประเมินใหม่") task.wait(0.25) end
+        return ok
+    elseif action.kind == "upgrade" then
+        local st = action.inst._stats
+        local before = tonumber(st.upgrade.Value) or 0
+        local ok, res = fire(R.upgradeUnit, action.inst)
+        local t0 = os.clock()
+        while os.clock() - t0 < 1.5 and (tonumber(st.upgrade.Value) or 0) == before do task.wait(0.1) end
+        local changed = (tonumber(st.upgrade.Value) or 0) ~= before
+        if changed or (ok and res) then
+            say("อัปเกรด " .. tostring(action.unit.id) .. " แล้วประเมินใหม่")
+            Place.spotCache = {} -- ระยะ/coverage เปลี่ยน
+            Place.placeStreak = 0
+            task.wait(0.15)
             return true
         end
-        Place.placeFail[action.unit.uuid] = (Place.placeFail[action.unit.uuid] or 0) + 1
-        Place.refused[spotKey(action.pos)] = true
-        if Place.placeFail[action.unit.uuid] >= 3 then Place.noSpot[action.unit.uuid] = 3 end
+        Place.upFail[action.inst] = os.clock()
         return false
-    end
-
-    local ok, res = fire(R.upgradeUnit, action.unit)
-    if ok and res then
-        say("อัปเกรด " .. tostring(action.unit.id) .. " แล้วประเมินใหม่")
-        task.wait(0.15)
-        return true
+    elseif action.kind == "sell" then
+        local ok = fire("sell_unit_ingame", action.inst)
+        if ok then
+            Place.sold[action.unit.uuid] = true -- ตัวที่ขายแล้วไม่ถูกวางกลับมาอีกในแมตช์นี้
+            Place.spotCache, Place.cap, Place.failStreak = {}, nil, 0
+            say(tostring(action.reason or "ขายยูนิต") .. " แล้วประเมินใหม่")
+            task.wait(0.3)
+        end
+        return ok
     end
     return false
 end
 
+-- หนึ่งรอบ = ประเมินใหม่ทั้งหมด แล้วทำ action เดียว
+function Economy.step()
+    if not prepareMatch() then return false end
+    local ctx = Economy.snapshot()
+    local action, why = Economy.decide(ctx, Economy.options(ctx))
+    if not action then
+        if why and why ~= Economy.lastMsg then Economy.lastMsg = why say(why) end
+        return false
+    end
+    Economy.lastMsg = nil
+    return Economy.act(action, ctx)
+end
+
 local function autoPlay()
     if R.autoPlay then fire(R.autoPlay, true) end
-    -- src ทำทีละ action: วางหรืออัปเกรดอย่างใดอย่างหนึ่ง แล้วประเมินใหม่รอบถัดไป
-    economyAction()
+    Economy.step()
     sellFarmLastWave()
 end
 
@@ -1611,6 +2418,8 @@ local function mainLoop()
             if inLobby() then
                 Place.ready = false
                 checkGems() -- เพชรถึงเกณฑ์ -> สุ่ม + สวม Mythic ถ้าได้
+                refreshEvoPicker()
+                autoEvolveLobby() -- ถ้าวัสดุ/สำเนาครบ ให้ Evo ก่อนจัดทีมรอบถัดไป
                 if alive() and not mysticDone() then equipBestTeam() end -- ยังได้ Mythic ไม่ครบ -> ใส่ตัวที่ดีที่สุดที่มี
                 if alive() and joinStage() then task.wait(8) end
             else
@@ -1630,6 +2439,7 @@ local function mainLoop()
                 if alive() and matchFinished() then
                     task.wait(2) -- รอผลลัพธ์
                     local won = lastResult and lastResult.victory
+                    if won ~= nil then Match.recordResult(won == true) end
                     if won ~= false then
                         markCleared()
                         sendWebhook("win", "🏆 ชนะด่าน", "เพชรตอนนี้: " .. gems(), 5763719)
@@ -1688,4 +2498,5 @@ hookAutoRejoin()
 resolveLogo()
 createLoading()
 local setSwitch = createMainUI(onToggle)
+refreshEvoPicker()
 if resume then task.wait(0.5) setSwitch(true) end

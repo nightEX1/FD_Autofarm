@@ -69,7 +69,7 @@ local FIELD_MAX        = 20                 -- จำนวนยูนิตบ
 
 -- รันสคริปต์ซ้ำเองหลังเกมวาร์ป/รีจอยน์ (ต้องใช้ executor ที่มี queue_on_teleport)
 -- ใส่อย่างใดอย่างหนึ่ง: SCRIPT_URL (ลิงก์ raw ของสคริปต์นี้) หรือเซฟไฟล์นี้ไว้ใน workspace ชื่อ SCRIPT_FILE
-local SCRIPT_URL   = "https://raw.githubusercontent.com/nightEX1/FD_Autofarm/main/DKHUB_Autofarm1.lua"
+local SCRIPT_URL   = "https://raw.githubusercontent.com/nightEX1/FD_Autofarm/main/DKHUB_Autofarm.lua"
 local SCRIPT_FILE  = "DKHUB_Autofarm1.lua"      -- ไฟล์ในโฟลเดอร์ workspace ของ executor
 local AUTO_REJOIN  = true                   -- หลุด/ถูกเตะ -> เข้าเกมใหม่เองแล้วรันสคริปต์ต่อ
 
