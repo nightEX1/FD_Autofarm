@@ -123,28 +123,13 @@ local function tween(obj, t, props, style, dir)
 end
 
 
--- โลโก้: ใช้ thumbnail เป็น fallback เพราะบาง executor โหลด rbxassetid ของ Decal ตรงๆ ไม่ได้
+-- โลโก้เป็น Asset ID โดยตรง ใช้ rbxthumb เฉพาะกรณี Roblox/executor โหลด asset ไม่สำเร็จ
 local LOGO_FALLBACK = "rbxthumb://type=Asset&id=78028716933387&w=420&h=420"
-local LOGO = LOGO_FALLBACK
+local LOGO = IMAGE_ID
 local function resolveLogo()
+    -- คงค่า rbxassetid ตาม Asset ID ที่ผู้ใช้ให้มา ไม่แปลงผ่าน GetObjects
     local id = tostring(IMAGE_ID):match("%d+")
-    if not id or id == "0" then return end
-    local done = false
-    task.spawn(function()
-        pcall(function()
-            local objs = game:GetObjects("rbxassetid://" .. id)
-            for _, o in ipairs(objs) do
-                local tex
-                if o:IsA("Decal") or o:IsA("Texture") then tex = o.Texture
-                elseif o:IsA("ImageLabel") or o:IsA("ImageButton") then tex = o.Image end
-                if tex and tex ~= "" and tex ~= "rbxassetid://0" then LOGO = tex break end
-            end
-            for _, o in ipairs(objs) do o:Destroy() end
-        end)
-        done = true
-    end)
-    local t0 = os.clock()
-    while not done and os.clock() - t0 < 4 do task.wait(0.05) end
+    if id and id ~= "0" then LOGO = "rbxassetid://" .. id end
 end
 local function setLogo(image)
     image.Image = LOGO
